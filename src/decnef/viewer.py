@@ -95,6 +95,14 @@ def _viewer_main(config: ViewerConfig, q, stop_event) -> None:
     except Exception:
         pass
     fig.tight_layout()
+    try:
+        _viewer_loop(fig, axes, config, q, stop_event, vlog, plt, nib)
+    except KeyboardInterrupt:      # Ctrl-C reaches the whole process group; the pipeline stops the run
+        pass
+    plt.close(fig)
+
+
+def _viewer_loop(fig, axes, config, q, stop_event, vlog, plt, nib) -> None:
     last_path = None
     while not stop_event.is_set():
         try:
@@ -114,7 +122,6 @@ def _viewer_main(config: ViewerConfig, q, stop_event) -> None:
             _draw_volume(fig, axes, data, volume_idx, path.name, config)
         except Exception as exc:
             vlog.warning("[VOLQC] could not render %s: %s", path, exc)
-    plt.close(fig)
 
 
 def _draw_volume(fig, axes, data, volume_idx, label, config) -> None:

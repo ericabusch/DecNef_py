@@ -243,6 +243,16 @@ def cmd_plot(a) -> int:
     return 0 if written else 1
 
 
+def cmd_web(a) -> int:
+    from .web.server import serve
+
+    _logging(a.verbose)
+    jobs_dir = a.jobs_dir or (Path.home() / ".decnef" / "web_jobs")
+    serve(a.configs, jobs_dir, watch=a.watch, launchers_file=a.launchers, host=a.host, port=a.port,
+          open_browser=not a.no_browser)
+    return 0
+
+
 def cmd_config_migrate(a) -> int:
     old = json.loads(Path(a.old).read_text())
     data = migrate_legacy(old, base_data=a.base_data, incoming_root=a.incoming, decoder_template=a.decoder_template)
@@ -314,6 +324,18 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--tr", type=float, default=None, help="TR in s (default: from session_metadata.json)")
     pl.set_defaults(func=cmd_plot)
 
+    w = sub.add_parser("web", help="browser dashboard: data-quality panels, event marks, settings editor, start/stop runs")
+    w.add_argument("--configs", type=Path, default=Path("configs"), help="folder of study config files to edit and run with")
+    w.add_argument("--watch", type=Path, action="append", default=[],
+                   help="extra folder to look for run outputs in (paths.base_data of every config is watched already)")
+    w.add_argument("--launchers", type=Path, default=None, help="YAML of task launchers (docs/web.md)")
+    w.add_argument("--jobs-dir", type=Path, default=None, help="where job logs and simulation outputs go (default ~/.decnef/web_jobs)")
+    w.add_argument("--host", default="127.0.0.1", help="interface to listen on (default: this computer only)")
+    w.add_argument("--port", type=int, default=8765)
+    w.add_argument("--no-browser", action="store_true", help="do not open a browser window")
+    w.add_argument("-v", "--verbose", action="store_true")
+    w.set_defaults(func=cmd_web)
+
     c = sub.add_parser("compare", help="compare two replay output folders (timestamps ignored)")
     c.add_argument("ref", type=Path)
     c.add_argument("new", type=Path)
@@ -360,6 +382,9 @@ def main(argv=None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:          # Ctrl-C / the dashboard's Stop: the session has already shut down in order
+        print("interrupted", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

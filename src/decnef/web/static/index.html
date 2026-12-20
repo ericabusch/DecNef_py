@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>decnef</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">decnef</div>
+  <nav>
+    <button class="tab active" data-tab="monitor">Monitor</button>
+    <button class="tab" data-tab="run">Run</button>
+    <button class="tab" data-tab="settings">Settings</button>
+    <button class="tab" data-tab="log">Log</button>
+  </nav>
+  <div id="jobstate" class="jobstate idle">no job</div>
+</header>
+<div id="alerts" class="alerts ok">waiting for data</div>
+
+<main>
+  <!-- ======================================================== monitor -->
+  <section id="tab-monitor" class="pane active">
+    <div class="toolbar">
+      <label>Run folder
+        <select id="run-select"></select>
+      </label>
+      <label class="inline"><input type="checkbox" id="follow-newest" checked> follow newest</label>
+      <span id="run-info" class="muted"></span>
+    </div>
+    <div class="monitor">
+      <aside class="side">
+        <h3>Panels</h3>
+        <div id="panel-toggles"></div>
+        <h3>Mark an event</h3>
+        <form id="mark-form" autocomplete="off">
+          <input id="mark-note" placeholder="e.g. participant moved  (press M)" maxlength="500">
+          <button type="submit">Mark</button>
+        </form>
+        <div id="mark-quick" class="quick">
+          <button data-note="motion">motion</button><button data-note="cough">cough</button>
+          <button data-note="asleep?">asleep?</button><button data-note="talking">talking</button>
+        </div>
+        <ul id="mark-list" class="marks"></ul>
+      </aside>
+      <div id="panels" class="panels"></div>
+    </div>
+  </section>
+
+  <!-- ======================================================== run -->
+  <section id="tab-run" class="pane">
+    <div class="card narrow">
+      <h3>Start a run</h3>
+      <label>What to start <select id="launcher-select"></select></label>
+      <div id="launcher-fields" class="grid2"></div>
+      <div class="buttons">
+        <button id="start-btn" class="primary">Start</button>
+        <button id="stop-btn" class="danger">Stop</button>
+      </div>
+      <p class="muted">Stop sends Ctrl-C (the pipeline's ordered shutdown), then terminates after 15 s. Jobs keep
+        running if this page or the dashboard server is closed.</p>
+      <div id="run-msg" class="msg"></div>
+    </div>
+    <div class="card narrow">
+      <h3>Jobs</h3>
+      <table id="jobs-table"><thead><tr><th>started</th><th>what</th><th>status</th><th>config</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <!-- ======================================================== settings -->
+  <section id="tab-settings" class="pane">
+    <div class="toolbar">
+      <label>Config <select id="config-select"></select></label>
+      <button id="config-reload">Reload</button>
+      <span id="config-lock" class="warn"></span>
+    </div>
+    <div class="settings">
+      <form id="config-form" class="config-form" autocomplete="off"></form>
+      <aside class="side wide">
+        <h3>Save</h3>
+        <label>File name <input id="save-name"></label>
+        <label class="inline"><input type="checkbox" id="save-overwrite"> overwrite (keeps a .bak copy)</label>
+        <div class="buttons">
+          <button id="validate-btn">Validate</button>
+          <button id="save-btn" class="primary">Save</button>
+        </div>
+        <div id="config-msg" class="msg"></div>
+        <h3>Changes</h3>
+        <ul id="config-diff" class="diff"></ul>
+        <p class="muted">Settings are checked by the pipeline's own validation before anything is written.
+          A running job keeps the settings it started with.</p>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ======================================================== log -->
+  <section id="tab-log" class="pane">
+    <div class="toolbar"><label>Job <select id="log-select"></select></label>
+      <label class="inline"><input type="checkbox" id="log-follow" checked> follow</label></div>
+    <pre id="log-text" class="log"></pre>
+  </section>
+</main>
+<script src="/static/charts.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

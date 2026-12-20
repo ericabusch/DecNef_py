@@ -33,8 +33,9 @@ src/decnef/
   rtpspy/         vendored RTPSpy volreg / regress (+ librtp)
   display.py      optional PsychoPy helpers (window, trigger, stop keys)
   prepare.py      EPI-space preparation without a T1 (phantom / pilot)
-  cli.py          decnef run | simulate | replay | compare | plot | prepare-epi | calibrate | config
+  cli.py          decnef run | simulate | replay | compare | plot | web | prepare-epi | calibrate | config
   qcplots.py      QC plots: scanner arrival timing, decoder-pattern correlation (live + PNG)
+  web/            `decnef web`: browser dashboard (data-quality panels, event marks, settings editor, start/stop runs; docs/web.md)
 examples/nf_events_launcher.py     a complete paradigm on the session API (--simulate for dry runs)
 examples/*.args                    argument files for the equivalence check
 configs/*.yaml                     the lab's settings files, migrated (configs/README.md)

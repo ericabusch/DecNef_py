@@ -41,11 +41,12 @@ sim = ["pydicom>=2.4"]
 # the repo as the reference implementation and run from the repo root, but are
 # not part of the distribution any more.
 package-dir = {"" = "src"}
-packages = ["decnef", "decnef.rtpspy"]
+packages = ["decnef", "decnef.rtpspy", "decnef.web"]
 include-package-data = false
 
 [tool.setuptools.package-data]
 "decnef.rtpspy" = ["librtp.so", "librtp.dylib"]
+"decnef.web" = ["static/*"]
 
 [project.scripts]
 decnef = "decnef.cli:main"
