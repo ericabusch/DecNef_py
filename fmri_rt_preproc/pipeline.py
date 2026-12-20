@@ -108,7 +108,7 @@ class FMRIRealtimePreprocessor:
             self._run_fastsurfer(t1, fastsurfer_dir)
 
         # ---------- 3. BRAIN MASKS ----------
-        t1_combined = self.anat_dir / "T1_combined_mask.nii"
+        t1_combined = prefer_uncompressed_nifti(self.anat_dir / "T1_combined_mask.nii")
 
         if t1_combined.exists():
             print("✓ Brain masks: already exist — skipping")
@@ -151,10 +151,11 @@ class FMRIRealtimePreprocessor:
         aparc_aseg = fs_mri_dir / "aparc.DKTatlas+aseg.deep.mgz"
 
         brainmask_noCSF = self.anat_dir / "brainmask_noCSF.nii"
-        filled = self.anat_dir / "brainmask_noCSF_filled.nii"
+        filled = prefer_uncompressed_nifti(self.anat_dir / "brainmask_noCSF_filled.nii")
         t1_brain = self.anat_dir / "T1_brain.nii"
         t1_mask_skull = self.anat_dir / "T1_mask_skull.nii"
-        t1_combined = self.anat_dir / "T1_combined_mask.nii"
+        t1_combined = prefer_uncompressed_nifti(self.anat_dir / "T1_combined_mask.nii")
+        rebuild_filled = not filled.exists() or not brainmask_noCSF.exists()
 
         # 1) binarize aparc+aseg into cortical/GM mask without CSF
         if not brainmask_noCSF.exists():
@@ -187,7 +188,11 @@ class FMRIRealtimePreprocessor:
                 "2029", "2030", "2031", "2034", "2035",
                 "--o", str(brainmask_noCSF)
             ])
+        # FSL normally writes .nii.gz even when given an output ending in .nii (FSLOUTPUTTYPE=NIFTI_GZ).
+        # Rebuild this intermediate on its own after a partially completed run. (upstream d3f0589)
+        if rebuild_filled:
             run(["fslmaths", str(brainmask_noCSF), "-fillh", str(filled)])
+            filled = prefer_uncompressed_nifti(filled)
         # 2) SynthStrip on T1_N4
         if not t1_brain.exists() or not t1_mask_skull.exists():
             run([
@@ -208,11 +213,14 @@ class FMRIRealtimePreprocessor:
                 "-applyxfm", "-usesqform",
                 "-out", str(brainmask_resampled)
             ])
+            brainmask_resampled = prefer_uncompressed_nifti(brainmask_resampled)
             run([
                 "fslmaths", str(brainmask_resampled),
                 "-mul", str(t1_mask_skull),
                 str(t1_combined)
             ])
+        if not prefer_uncompressed_nifti(t1_combined).is_file():
+            raise FileNotFoundError(f"Brain mask generation produced neither {t1_combined} nor its compressed NIfTI counterpart.")
 
     def _run_synthmorph(self, t1_n4: Path):
         warp = self.anat_dir / "warp_T1_to_MNI_synth.nii"
@@ -568,7 +576,7 @@ class FMRIRealtimePreprocessor:
 
     def _register_epi_to_t1(self, run_dir: Path, epi_mean: Path, epi_mask_mean: Path):
         t1_n4 = self.anat_dir / "T1_N4.nii"
-        t1_combined = self.anat_dir / "T1_combined_mask.nii"
+        t1_combined = prefer_uncompressed_nifti(self.anat_dir / "T1_combined_mask.nii")   # FSL may have written .nii.gz
 
         out_prefix = self.trans_dir / "epi2t1_"
         warped = self.trans_dir / "epi2t1_Warped.nii"
