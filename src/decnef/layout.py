@@ -208,6 +208,10 @@ class RunLayout:
         return self.run_dir / "coverage"
 
     @property
+    def pattern_csv(self) -> Path:
+        return self.run_dir / "decoder_pattern_rt.csv"
+
+    @property
     def coverage_csv(self) -> Path:
         return self.run_dir / "coverage_rt.csv"
 

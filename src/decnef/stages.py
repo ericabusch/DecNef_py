@@ -198,6 +198,7 @@ class RunState:
     timing: Optional[dict] = None               # per-stage durations of the volume being committed (stage_timing)
     coverage: bool = False                      # pipeline.registration_mode == partial_epi
     ref_mask: Optional[np.ndarray] = None       # reference EPI brain mask (coverage fractions)
+    pattern: Optional[np.ndarray] = None        # decoder training pattern at the decoder voxels (qc.pattern_correlation)
     mc_support: Optional[np.ndarray] = None     # this volume's covered voxels on the reference EPI grid
     final_support: Optional[np.ndarray] = None  # ... carried to the final (analysis) grid
 
@@ -458,6 +459,21 @@ def smooth_stage(state: RunState, score_input: Path, score_input_orig: Optional[
     return out, out_orig
 
 
+def pattern_correlation(values: np.ndarray, pattern: np.ndarray, covered: Optional[np.ndarray] = None) -> tuple[float, int]:
+    """Pearson r across voxels (finite, and covered with partial_epi) between a volume and the training pattern.
+    NaN when fewer than 3 voxels or either side is constant."""
+    keep = np.isfinite(values) & np.isfinite(pattern)
+    if covered is not None:
+        keep &= covered
+    n = int(keep.sum())
+    if n < 3:
+        return float("nan"), n
+    a = values[keep].astype(np.float64) - values[keep].mean(dtype=np.float64)
+    b = pattern[keep].astype(np.float64) - pattern[keep].mean(dtype=np.float64)
+    denom = np.sqrt((a * a).sum() * (b * b).sum())
+    return (float((a * b).sum() / denom) if denom > 0 else float("nan")), n
+
+
 def score_stage(state: RunState, score_input: Path, score_input_orig: Optional[Path], volume_idx: int,
                 reg_ready: bool) -> dict:
     """Decoder score (+ z against the reference run); writes scores.csv / scores_z.csv.
@@ -480,6 +496,11 @@ def score_stage(state: RunState, score_input: Path, score_input_orig: Optional[P
         z_score = (raw_score - stats["mean"]) / stats["std"]
         outputs.append_score_z(lay.scores_z_csv, volume_idx, timestamp, raw_score, z_score, stats, reg_ready=reg_ready)
         message["score_z"] = z_score
+    if state.pattern is not None:
+        r, n = pattern_correlation(score_data[state.scorer.mask].ravel(), state.pattern,
+                                   state.final_support[state.scorer.mask].ravel() if state.coverage else None)
+        outputs.append_pattern(lay.pattern_csv, volume_idx, r, n, reg_ready, stage)
+        message["pattern_r"] = r
     log_step("SCORE", volume_idx, f"raw={raw_score:.4f}" + (f" z={message['score_z']:.4f}" if "score_z" in message else ""), start_t=t0)
     mark(state, "score", t0)
     return message

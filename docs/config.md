@@ -25,6 +25,8 @@ decoder:
   reference_score_run: null        # run whose scores.csv gives the z-score mean/std   (old --rs)
   enable_scoring: true
   enable_original_score: false     # also score the un-regressed volume -> score_original
+  pattern: null                    # training-pattern NIfTI on the decoder grid, for qc.pattern_correlation
+                                   # (default: the ROI file's template column)
 
 pipeline:
   TR: 1.4                          # required
@@ -88,6 +90,12 @@ qc:
   every_n: 1
   max_queue: 2
   window_title: RT volume QC
+  timing_plot: false               # plot when each volume arrived from the scanner (gap vs TR, offset from schedule);
+                                   # records stage_timing_rt.csv even with pipeline.engine.stage_timing: false
+  pattern_correlation: false       # per volume: Pearson r across decoder voxels, final volume vs decoder.pattern
+                                   # -> decoder_pattern_rt.csv
+  live_plots: false                # also redraw the enabled plots in a window during the run
+                                   # (PNGs go to <run>/plots/ at the end either way; again any time: decnef plot RUN_DIR)
 
 stages:                            # optional: trial-stage labels for scores.csv / ScoreEvent.stage
   baseline_trs: 20                 # after pipeline.skip_first_trs

@@ -37,6 +37,8 @@ class DecoderConfig:
     reference_score_run: Optional[str] = None   # run whose scores.csv gives z-score mean/std (old --rs)
     enable_scoring: bool = True
     enable_original_score: bool = False  # also score the un-regressed volume (score_original)
+    pattern: Optional[Path] = None      # training pattern NIfTI on the decoder grid (qc.pattern_correlation);
+                                        # default: the ROI file's template column
 
 
 @dataclass
@@ -152,6 +154,9 @@ class QcConfig:
     every_n: int = 1
     max_queue: int = 2
     window_title: str = "RT volume QC"
+    timing_plot: bool = False           # arrival timing (scanner -> this computer) plot; turns stage_timing on
+    pattern_correlation: bool = False   # per-volume r(final volume, decoder training pattern) -> decoder_pattern_rt.csv
+    live_plots: bool = False            # also show the enabled plots in a window during the run (PNGs are always saved)
 
 
 @dataclass

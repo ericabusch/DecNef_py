@@ -58,6 +58,8 @@ zeros or an un-regressed volume.
 | `regression_status_rt.csv` | `volume_idx, fd, dvars, dvars_z, fd_censor, dvars_censor, reg_ready, biopac_missing` |
 | `biopac_timelag.csv`, `biopac_regressors_rx.csv` | physio timing / received regressors |
 | `stage_timing_rt.csv` (with `pipeline.engine.stage_timing`) | `volume_idx, event_timestamp, submit_timestamp, compute_start_timestamp, volume_timestamp, compute_end_timestamp, commit_start_timestamp, commit_end_timestamp, event_to_submit_s, submit_to_compute_s, dicom_s, compute_to_commit_s, unwarp_s, mc_s, censor_s, reg_s, status_s, trans_s, smooth_s, score_s, commit_s, event_to_done_s` — `event_timestamp` is the first inotify/FSEvents event the watcher saw for the scan, so `event_to_submit_s + submit_to_compute_s` is the real queue wait inside the pipeline, separate from the scanner's trigger-to-file latency (`acquisition_speed_rt.csv`) |
+| `decoder_pattern_rt.csv` (with `qc.pattern_correlation`) | `volume_idx, pattern_r, n_voxels, reg_ready, stage`: Pearson r across the decoder's (covered) voxels between the final, scored volume and the decoder's training pattern |
+| `plots/arrival_timing.png`, `plots/decoder_pattern.png` (with `qc.timing_plot` / `qc.pattern_correlation`) | written at the end of the run and by `decnef plot RUN_DIR`; `qc.live_plots` shows them during the run |
 | `coverage_rt.csv`, `coverage/` (with `pipeline.registration_mode: partial_epi`) | `volume_idx, epi_covered_fraction, final_covered_fraction, decoder_voxels_covered_fraction, decoder_weight_covered_fraction`; per-volume coverage masks (docs/partial_epi.md) |
 | `session_metadata.json`, `preprocessing_order.json` | metadata, provenance |
 

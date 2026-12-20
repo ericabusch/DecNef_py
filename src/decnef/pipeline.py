@@ -38,6 +38,7 @@ from .smoothing import prepare_smoother
 from .stages import (COVERAGE_POLICY, MotionRegressor, RunState, VoxelNormalizer, censor_stage, motion_stage, regression_stage,
                      score_stage, smooth_stage, status_stage, transform_stage, unwarp_stage)
 from .tools import require, run
+from .qcplots import LivePlots, write_plots
 from .viewer import ViewerConfig, ViewerHandle
 
 log = logging.getLogger(__name__)
@@ -213,6 +214,15 @@ def build_state(settings: Settings, layout: RunLayout, decoder_template: Optiona
                      score_tracker=StageSchedule.from_config(settings.stages, p.skip_first_trs), reference_score_stats=reference_score_stats,
                      physio=physio, dvars_mask=dvars_mask, coverage=p.registration_mode == "partial_epi",
                      ref_mask=ref_mask)
+    if settings.qc.pattern_correlation:
+        if scorer is None:
+            raise PipelineError("qc.pattern_correlation needs the decoder (decoder.enable_scoring: true)")
+        state.pattern = scorer.pattern_values(settings.decoder.pattern)
+        if state.pattern is None:
+            raise PipelineError("qc.pattern_correlation: no training pattern; set decoder.pattern (NIfTI on the decoder "
+                                "grid) or use an ROI file whose template column holds the pattern")
+        log.info("[PATTERN] decoder pattern from %s (%d voxels)", settings.decoder.pattern or settings.decoder.roi_txt,
+                 state.pattern.size)
     if state.coverage:
         log.info("[COVERAGE] partial_epi: per-volume field-of-view coverage masks the final output (%s)", COVERAGE_POLICY)
     if motion_regressor is not None:
@@ -224,7 +234,7 @@ def build_state(settings: Settings, layout: RunLayout, decoder_template: Optiona
 def process_volume(state: RunState, raw_nii: Path, volume_idx: int, volume_timestamp: float) -> dict:
     """All ordered stages for one volume. Returns the queue message (kind/source added by the caller).
     With `pipeline.engine.stage_timing` the per-stage durations are left in `state.timing`."""
-    state.timing = {} if state.settings.pipeline.engine.stage_timing else None
+    state.timing = {} if (state.settings.pipeline.engine.stage_timing or state.settings.qc.timing_plot) else None
     img = unwarp_stage(state, raw_nii, volume_idx)
     mc_img, mc_nii, fd_value, fd_to_save = motion_stage(state, img, volume_idx)
     fd_censor, dvars_censor = censor_stage(state, np.asanyarray(mc_img.dataobj), volume_idx, fd_value, fd_to_save)
@@ -258,8 +268,16 @@ def run_pipeline(settings: Settings, layout: RunLayout, score_queue=None, stop_e
                            outputs.session_metadata_payload(settings, layout, decoder_template, state.reference_score_stats, PIPELINE_ORDER))
     if settings.stages is not None:
         outputs.write_metadata(layout.metadata_json, {"stages": state.score_tracker.to_metadata()})
+    if settings.qc.pattern_correlation:
+        outputs.write_metadata(layout.metadata_json, {"decoder_pattern": {
+            "source": str(settings.decoder.pattern or settings.decoder.roi_txt), "n_voxels": int(state.pattern.size),
+            "stage": "final volume as scored (after transform, masking/smoothing)"}})
     viewer = ViewerHandle(ViewerConfig.from_settings(settings.qc))
     viewer.start()
+    qc = settings.qc
+    live = LivePlots(layout.run_dir, settings.pipeline.TR, qc.timing_plot, qc.pattern_correlation) if qc.live_plots else None
+    if live is not None:
+        live.start()
 
     def put(message: dict) -> None:
         if score_queue is None:
@@ -349,5 +367,12 @@ def run_pipeline(settings: Settings, layout: RunLayout, score_queue=None, stop_e
             state.physio.send_run_end()
             state.physio.stop()
         viewer.stop()
+        if live is not None:
+            live.stop()
+        if qc.timing_plot or qc.pattern_correlation:
+            try:
+                write_plots(layout.run_dir, settings.pipeline.TR, timing=qc.timing_plot, pattern=qc.pattern_correlation)
+            except Exception as exc:          # plotting never fails a run
+                log.warning("[PLOT] could not write plots: %s", exc)
         observer.join(timeout=5)
     return {"committed": engine.committed, "failed": engine.failed}

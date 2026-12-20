@@ -73,6 +73,14 @@ def append_biopac_timelag(path: Path, volume_idx: int, trigger_timestamp: float,
             [volume_idx, f"{trigger_timestamp:.6f}", f"{volume_timestamp:.6f}", f"{timelag_s:.6f}", f"{avg_timelag_s:.6f}"])
 
 
+PATTERN_COLUMNS = ["volume_idx", "pattern_r", "n_voxels", "reg_ready", "stage"]
+
+
+def append_pattern(path: Path, volume_idx: int, r: float, n_voxels: int, reg_ready: bool, stage: Optional[str]) -> None:
+    """Pearson r across the decoder's (covered) voxels between the final volume and the training pattern."""
+    _append(path, PATTERN_COLUMNS, [volume_idx, f"{r:.6f}", n_voxels, int(bool(reg_ready)), stage or ""])
+
+
 COVERAGE_COLUMNS = ["volume_idx", "epi_covered_fraction", "final_covered_fraction", "decoder_voxels_covered_fraction",
                     "decoder_weight_covered_fraction"]
 

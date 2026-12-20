@@ -79,6 +79,22 @@ class DecoderScorer:
         self.w = dec[self.mask].ravel()
         self.bias = 0.0
 
+    def pattern_values(self, pattern_path: Optional[Path] = None) -> Optional[np.ndarray]:
+        """The decoder's training pattern at its voxels (same order as `w`), for pattern-correlation QC: a NIfTI
+        on the decoder grid if given, else the ROI file's template column (None when absent or constant)."""
+        if pattern_path is not None:
+            img = nib.load(str(pattern_path))
+            data = np.squeeze(np.asanyarray(img.dataobj).astype(np.float32))
+            if data.shape != tuple(self.dims):
+                raise ValueError(f"decoder pattern {pattern_path} has shape {data.shape}; the decoder grid is {tuple(self.dims)}")
+            values = data[self.mask].ravel()
+            if not np.isfinite(values).all():
+                raise ValueError(f"decoder pattern {pattern_path} has nonfinite values at decoder voxels")
+            return values
+        if self.template is not None and self.template.size and np.ptp(self.template) > 0:
+            return self.template.astype(np.float32)
+        return None
+
     def check_shape(self, shape: tuple) -> None:
         if tuple(shape) != tuple(self.dims):
             raise ValueError(f"volume shape {tuple(shape)} does not match decoder grid {tuple(self.dims)} ({self.source})")

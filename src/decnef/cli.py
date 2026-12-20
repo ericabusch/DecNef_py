@@ -230,6 +230,19 @@ def cmd_compare(a) -> int:
 
 
 # ----------------------------------------------------------------------------- config
+def cmd_plot(a) -> int:
+    from .qcplots import write_plots
+
+    written = []
+    for run_dir in a.run_dirs:
+        written += write_plots(Path(run_dir), a.tr)
+    for p in written:
+        print(p)
+    if not written:
+        print("nothing to plot: no stage_timing_rt.csv / decoder_pattern_rt.csv in the given run folder(s)")
+    return 0 if written else 1
+
+
 def cmd_config_migrate(a) -> int:
     old = json.loads(Path(a.old).read_text())
     data = migrate_legacy(old, base_data=a.base_data, incoming_root=a.incoming, decoder_template=a.decoder_template)
@@ -295,6 +308,11 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--max-volumes", type=int, default=None)
     rp.add_argument("--timeout", type=float, default=120.0)
     rp.set_defaults(func=cmd_replay)
+
+    pl = sub.add_parser("plot", help="write the QC plots (arrival timing, decoder pattern correlation) into RUN_DIR/plots/")
+    pl.add_argument("run_dirs", nargs="+", help="run output folder(s): .../sub-S/D/func/<run>")
+    pl.add_argument("--tr", type=float, default=None, help="TR in s (default: from session_metadata.json)")
+    pl.set_defaults(func=cmd_plot)
 
     c = sub.add_parser("compare", help="compare two replay output folders (timestamps ignored)")
     c.add_argument("ref", type=Path)
