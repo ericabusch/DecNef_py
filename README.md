@@ -91,7 +91,11 @@ Simulation parameters are not config keys: they are passed to
 ### 4.1 Prepare the subject/day (offline, once)
 
 Still the original scripts: `python run_preproc.py --sub S --day D ...`
-(`readme_old.txt`). It produces `sub-S/anat/`, `S/D/fmap/pair-apNNN_paMMM/`,
+(`readme_old.txt`). Pass the study's settings with `--settings-file configs/<study>.yaml`
+(or a legacy `*_settings.json`): the preparation takes `fieldmap.method` and
+`fieldmap.epi_phase_encoding` from it, so the reference is unwarped with the same
+polarity as the live run (without it: pyhysco / PA). The resting-state launchers pass
+their `--settings-file` through. It produces `sub-S/anat/`, `S/D/fmap/pair-apNNN_paMMM/`,
 `S/D/func/trans/` under `paths.base_data`. The PyHySCO **native
 calibration** (`native_unwarp_v1/` inside the pair folder) is built by the
 preparation, or at run start from the raw `AP/PA.nii.gz` if missing (as the

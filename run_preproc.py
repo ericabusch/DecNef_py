@@ -1,6 +1,7 @@
 # run_preproc.py
 import logging
 import argparse
+import json
 from pathlib import Path
 import shutil
 import time
@@ -301,6 +302,48 @@ def _find_fieldmap(fmap_dir: Path, prefix: str) -> Path:
         return find_source(fmap_dir, prefix)
 
 
+PREP_FIELDMAP_METHODS = {"pyhysco", "ants"}
+PREP_PHASE_ENCODINGS = {"AP", "PA"}
+
+
+def load_prep_fieldmap_settings(settings_file: Path | None) -> dict:
+    """Fieldmap method and EPI phase encoding for the preparation, from the study's settings.
+
+    The preparation must unwarp the reference with the same polarity as the live BOLD, so it reads
+    them from the same file the launcher uses. Accepts the legacy flat JSON (`fieldmap_method`,
+    `epi_phase_encoding`) and the decnef YAML/JSON (`pipeline.fieldmap.method`,
+    `pipeline.fieldmap.epi_phase_encoding`). Without a file: the historical defaults, pyhysco / PA.
+    """
+    out = {"fieldmap_method": "pyhysco", "epi_phase_encoding": "PA"}
+    if settings_file is None:
+        return out
+    path = Path(settings_file).expanduser()
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        import yaml
+
+        data = yaml.safe_load(text)
+    else:
+        data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: top level must be a mapping")
+    pipeline = data.get("pipeline")
+    if isinstance(pipeline, dict):                      # decnef layout
+        fmap = pipeline.get("fieldmap") or {}
+        method, pe = fmap.get("method"), fmap.get("epi_phase_encoding")
+    else:                                               # legacy RegressorSettings JSON
+        method, pe = data.get("fieldmap_method"), data.get("epi_phase_encoding")
+    if method is not None:
+        out["fieldmap_method"] = str(method).lower()
+    if pe is not None:
+        out["epi_phase_encoding"] = str(pe).upper()
+    if out["fieldmap_method"] not in PREP_FIELDMAP_METHODS:
+        raise ValueError(f"{path}: fieldmap method {out['fieldmap_method']!r} not in {sorted(PREP_FIELDMAP_METHODS)}")
+    if out["epi_phase_encoding"] not in PREP_PHASE_ENCODINGS:
+        raise ValueError(f"{path}: epi_phase_encoding {out['epi_phase_encoding']!r} not in {sorted(PREP_PHASE_ENCODINGS)}")
+    return out
+
+
 def main():
     start = time.time()
     parser = argparse.ArgumentParser()
@@ -341,6 +384,13 @@ def main():
         "--epi-block",
         type=int,
         help="Block/run id for the EPI DICOMs inside incoming-root (used to stage scans 11-30 into func/trans).",
+    )
+    parser.add_argument(
+        "--settings-file",
+        type=Path,
+        default=None,
+        help="Study settings (legacy JSON or decnef YAML/JSON). The preparation takes the fieldmap method "
+             "and EPI phase encoding (AP/PA) from it, so the reference matches the live run. Default: pyhysco / PA.",
     )
     parser.add_argument(
         "--no-save-config",
@@ -444,6 +494,11 @@ def main():
         pa_file=pa_path,
         fieldmap_dir=fmap_dir,
     )
+    prep = load_prep_fieldmap_settings(args.settings_file)
+    cfg.fieldmap_method = prep["fieldmap_method"]
+    cfg.epi_phase_encoding = prep["epi_phase_encoding"]
+    log.info("Preparation fieldmap method=%s, EPI phase encoding=%s (%s)", cfg.fieldmap_method,
+             cfg.epi_phase_encoding, args.settings_file or "defaults")
 
     # Optionally save config.json so you can re-use it later
     config_path = day_root / "config.json"

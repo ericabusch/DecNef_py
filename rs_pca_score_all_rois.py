@@ -549,6 +549,7 @@ def main() -> None:
             ap_block=args.ap_block,
             pa_block=args.pa_block,
             epi_block=epi_block,
+            settings_file=args.settings_file,
         )
         if args.prep_surface_rois:
             _run_prep_surface_rois(base_data, sub, args.day)

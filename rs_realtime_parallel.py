@@ -136,6 +136,7 @@ def _run_preproc(
     ap_block: Optional[int],
     pa_block: Optional[int],
     epi_block: int,
+    settings_file: Optional[str] = None,
 ) -> None:
     cmd = [
         sys.executable,
@@ -157,6 +158,9 @@ def _run_preproc(
         cmd += ["--ap-block", str(ap_block)]
     if pa_block is not None:
         cmd += ["--pa-block", str(pa_block)]
+    if settings_file is not None:
+        # The preparation must unwarp the reference with the live run's phase encoding / fieldmap method.
+        cmd += ["--settings-file", str(Path(settings_file).expanduser().resolve())]
     log.info("Running offline preprocessing: %s", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
@@ -781,6 +785,7 @@ def main() -> None:
             ap_block=args.ap_block,
             pa_block=args.pa_block,
             epi_block=epi_block,
+            settings_file=args.settings_file,
         )
         if args.prep_surface_rois:
             _run_prep_surface_rois(base_data, args.sub, args.day)
