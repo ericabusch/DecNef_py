@@ -72,3 +72,6 @@ Not done (upstream handles these in later commits that also change the
 full-brain pipeline): the GLM still sees the edge voxels' time series as
 acquired, including volumes where motion moved them out of view; and the
 nuisance masks are the static T1 masks mapped into the slab.
+
+Open work (validation with a cropped full-brain run, the edge-voxel margin, decoder coverage) is
+pinned in `docs/to-do-1023.md`, "Pinned for later: slab (partial-coverage) EPI".
