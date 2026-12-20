@@ -124,6 +124,7 @@ class PipelineConfig:
     engine: EngineConfig = field(default_factory=EngineConfig)
     truncate_t1_to_epi_fov: bool = True    # used by the rs_pca plugin's T1 reference
     truncate_t1_padding_vox: int = 2
+    registration_threads: int = 1          # preparation (run_preproc.py): ITK threads for epi->T1 ANTs; 1 = repeatable
 
 
 @dataclass
@@ -278,6 +279,8 @@ def _validate(s: Settings) -> Settings:
         raise ConfigError("pipeline.smoothing_fwhm_mm must be finite and >= 0")
     if p.voxel_norm_ref_volumes < 1:
         raise ConfigError("pipeline.voxel_norm_ref_volumes must be >= 1")
+    if p.registration_threads < 1:
+        raise ConfigError("pipeline.registration_threads must be >= 1")
     if p.skip_first_trs < 0:
         raise ConfigError("pipeline.skip_first_trs must be >= 0")
     if p.engine.max_workers < 1 or p.engine.rt_max_scan_length < 1 or p.engine.max_retries < 0:
@@ -423,6 +426,7 @@ _LEGACY_MAP = {
     "rt_max_scan_length": "pipeline.engine.rt_max_scan_length",
     "truncate_t1_to_epi_fov": "pipeline.truncate_t1_to_epi_fov",
     "truncate_t1_padding_vox": "pipeline.truncate_t1_padding_vox",
+    "registration_threads": "pipeline.registration_threads",
     "enable_biopac_physio": "physio.enable",
     "biopac_host": "physio.host",
     "biopac_port": "physio.port",

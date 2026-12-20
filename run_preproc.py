@@ -306,15 +306,17 @@ PREP_FIELDMAP_METHODS = {"pyhysco", "ants"}
 PREP_PHASE_ENCODINGS = {"AP", "PA"}
 
 
-def load_prep_fieldmap_settings(settings_file: Path | None) -> dict:
-    """Fieldmap method and EPI phase encoding for the preparation, from the study's settings.
+def load_prep_settings(settings_file: Path | None) -> dict:
+    """Fieldmap method, EPI phase encoding and registration threads for the preparation, from the study's settings.
 
     The preparation must unwarp the reference with the same polarity as the live BOLD, so it reads
     them from the same file the launcher uses. Accepts the legacy flat JSON (`fieldmap_method`,
     `epi_phase_encoding`) and the decnef YAML/JSON (`pipeline.fieldmap.method`,
     `pipeline.fieldmap.epi_phase_encoding`). Without a file: the historical defaults, pyhysco / PA.
+    `registration_threads` (legacy) / `pipeline.registration_threads` (decnef): ITK threads for the
+    epi->T1 ANTs fit, default 1 (repeatable).
     """
-    out = {"fieldmap_method": "pyhysco", "epi_phase_encoding": "PA"}
+    out = {"fieldmap_method": "pyhysco", "epi_phase_encoding": "PA", "registration_threads": 1}
     if settings_file is None:
         return out
     path = Path(settings_file).expanduser()
@@ -331,16 +333,23 @@ def load_prep_fieldmap_settings(settings_file: Path | None) -> dict:
     if isinstance(pipeline, dict):                      # decnef layout
         fmap = pipeline.get("fieldmap") or {}
         method, pe = fmap.get("method"), fmap.get("epi_phase_encoding")
+        threads = pipeline.get("registration_threads")
     else:                                               # legacy RegressorSettings JSON
         method, pe = data.get("fieldmap_method"), data.get("epi_phase_encoding")
+        threads = data.get("registration_threads")
     if method is not None:
         out["fieldmap_method"] = str(method).lower()
     if pe is not None:
         out["epi_phase_encoding"] = str(pe).upper()
+    if threads is not None:
+        out["registration_threads"] = threads
     if out["fieldmap_method"] not in PREP_FIELDMAP_METHODS:
         raise ValueError(f"{path}: fieldmap method {out['fieldmap_method']!r} not in {sorted(PREP_FIELDMAP_METHODS)}")
     if out["epi_phase_encoding"] not in PREP_PHASE_ENCODINGS:
         raise ValueError(f"{path}: epi_phase_encoding {out['epi_phase_encoding']!r} not in {sorted(PREP_PHASE_ENCODINGS)}")
+    t = out["registration_threads"]
+    if isinstance(t, bool) or not isinstance(t, int) or t < 1:
+        raise ValueError(f"{path}: registration_threads must be a positive integer, got {t!r}")
     return out
 
 
@@ -391,6 +400,13 @@ def main():
         default=None,
         help="Study settings (legacy JSON or decnef YAML/JSON). The preparation takes the fieldmap method "
              "and EPI phase encoding (AP/PA) from it, so the reference matches the live run. Default: pyhysco / PA.",
+    )
+    parser.add_argument(
+        "--registration-threads",
+        type=int,
+        default=None,
+        help="ITK threads for the epi->T1 antsRegistration (overrides the settings file; default 1). "
+             "1 gives the same transform on every run and machine; more threads are faster but not repeatable.",
     )
     parser.add_argument(
         "--no-save-config",
@@ -494,11 +510,13 @@ def main():
         pa_file=pa_path,
         fieldmap_dir=fmap_dir,
     )
-    prep = load_prep_fieldmap_settings(args.settings_file)
+    prep = load_prep_settings(args.settings_file)
     cfg.fieldmap_method = prep["fieldmap_method"]
     cfg.epi_phase_encoding = prep["epi_phase_encoding"]
-    log.info("Preparation fieldmap method=%s, EPI phase encoding=%s (%s)", cfg.fieldmap_method,
-             cfg.epi_phase_encoding, args.settings_file or "defaults")
+    cfg.registration_threads = args.registration_threads if args.registration_threads is not None \
+        else prep["registration_threads"]
+    log.info("Preparation fieldmap method=%s, EPI phase encoding=%s, registration threads=%d (%s)",
+             cfg.fieldmap_method, cfg.epi_phase_encoding, cfg.registration_threads, args.settings_file or "defaults")
 
     # Optionally save config.json so you can re-use it later
     config_path = day_root / "config.json"

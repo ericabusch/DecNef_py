@@ -35,6 +35,13 @@ def gunzip_python(gz_path):
     return out_path
 
 
+def validate_registration_threads(value) -> int:
+    """ITK threads for the anatomical ANTs fit: a positive integer (not a bool)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"registration_threads must be a positive integer, got {value!r}.")
+    return value
+
+
 def prefer_uncompressed_nifti(path_nii: Path) -> Path:
     """Prefer .nii, but fall back to .nii.gz for backward compatibility."""
     if path_nii.exists():
@@ -59,6 +66,7 @@ class FMRIRealtimePreprocessor:
         self.fastsurfer_sid = self.cfg.subject_id
         self.fieldmap_method = str(getattr(cfg, "fieldmap_method", "pyhysco")).lower()
         self.epi_phase_encoding = str(getattr(cfg, "epi_phase_encoding", "PA")).upper()
+        self.registration_threads = validate_registration_threads(getattr(cfg, "registration_threads", 1))
 
         # Day-level references made from the first preprocessed run.
         self.rt_distorted_motion_ref_epi = self.trans_dir / "rt_ref_epi.nii"
@@ -590,13 +598,16 @@ class FMRIRealtimePreprocessor:
 
         # Otherwise, run registration ONCE using this run’s epi_mean/mask
         ensure_dir(self.trans_dir)
-        print("→ Running epi→T1 antsRegistration (global)")
+        print(f"→ Running epi→T1 antsRegistration (global, {self.registration_threads} ITK thread(s))")
 
+        # ITK thread count changes the fit (multithreaded metric sums are not reproducible), so the same
+        # inputs give the same transform only at a fixed count. 1 thread (the default) is repeatable but
+        # slower: upstream measured ~78 s vs ~20 s with 8 threads, and 30/30 identical single-thread fits.
         cmd = [
             "bash", "-c",
             f"""
             export ANTS_USE_GPU=1
-            export ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=$(nproc)
+            export ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS={self.registration_threads}
             export OMP_NUM_THREADS=$(nproc)
             antsRegistration \
               --dimensionality 3 \

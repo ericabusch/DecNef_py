@@ -95,7 +95,9 @@ Still the original scripts: `python run_preproc.py --sub S --day D ...`
 (or a legacy `*_settings.json`): the preparation takes `fieldmap.method` and
 `fieldmap.epi_phase_encoding` from it, so the reference is unwarped with the same
 polarity as the live run (without it: pyhysco / PA). The resting-state launchers pass
-their `--settings-file` through. It produces `sub-S/anat/`, `S/D/fmap/pair-apNNN_paMMM/`,
+their `--settings-file` through. The epi→T1 ANTs fit runs on `pipeline.registration_threads`
+ITK threads (default 1, or `--registration-threads N`): one thread gives the same transform
+every time, on any machine; more threads are faster but the fit then varies between runs. It produces `sub-S/anat/`, `S/D/fmap/pair-apNNN_paMMM/`,
 `S/D/func/trans/` under `paths.base_data`. The PyHySCO **native
 calibration** (`native_unwarp_v1/` inside the pair folder) is built by the
 preparation, or at run start from the raw `AP/PA.nii.gz` if missing (as the

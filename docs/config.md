@@ -63,6 +63,8 @@ pipeline:
     stage_timing: false            # write stage_timing_rt.csv (filesystem event -> dcm2niix -> every ordered stage)
   truncate_t1_to_epi_fov: true     # used by the rs_pca plugin's T1 reference
   truncate_t1_padding_vox: 2
+  registration_threads: 1          # preparation only (run_preproc.py --settings-file): ITK threads for the epi->T1
+                                   # antsRegistration. 1 gives the same transform every time; more is faster but not repeatable
 
 physio:                            # BIOPAC RetroTS regressors (old biopac_*; enable was true by default, now false)
   enable: false

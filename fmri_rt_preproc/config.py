@@ -22,6 +22,7 @@ class SubjectDayConfig:
     fieldmap_dir: Path | None = None
     fieldmap_method: str = "pyhysco"
     epi_phase_encoding: str = "PA"
+    registration_threads: int = 1     # ITK threads for epi->T1 antsRegistration; 1 = repeatable fits
     project_root = Path(__file__).resolve().parents[1]
     decoder_template = project_root / "decoders" / "rweights_NSF_grouppred_cvpcrTMP_nonzeros.nii"
 
@@ -47,6 +48,7 @@ class SubjectDayConfig:
             runs=runs,
             fieldmap_method=cfg.get("fieldmap_method", "pyhysco"),
             epi_phase_encoding=cfg.get("epi_phase_encoding", "PA"),
+            registration_threads=int(cfg.get("registration_threads", 1)),
         )
 
     @classmethod
@@ -196,6 +198,7 @@ class SubjectDayConfig:
             },
             "fieldmap_method": self.fieldmap_method,
             "epi_phase_encoding": self.epi_phase_encoding,
+            "registration_threads": self.registration_threads,
             "ap_file": str(self.ap_file.relative_to(root)),
             "pa_file": str(self.pa_file.relative_to(root)),
             "fieldmap_dir": str((self.fieldmap_dir or self.ap_file.parent).relative_to(root)),
