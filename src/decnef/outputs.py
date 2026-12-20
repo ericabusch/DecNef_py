@@ -73,6 +73,34 @@ def append_biopac_timelag(path: Path, volume_idx: int, trigger_timestamp: float,
             [volume_idx, f"{trigger_timestamp:.6f}", f"{volume_timestamp:.6f}", f"{timelag_s:.6f}", f"{avg_timelag_s:.6f}"])
 
 
+STAGE_TIMING_COLUMNS = ["volume_idx", "event_timestamp", "submit_timestamp", "compute_start_timestamp", "volume_timestamp",
+                        "compute_end_timestamp", "commit_start_timestamp", "commit_end_timestamp",
+                        "event_to_submit_s", "submit_to_compute_s", "dicom_s", "compute_to_commit_s",
+                        "unwarp_s", "mc_s", "censor_s", "reg_s", "status_s", "trans_s", "smooth_s", "score_s",
+                        "commit_s", "event_to_done_s"]
+
+
+def _fmt(x: Optional[float]) -> str:
+    return "" if x is None else f"{x:.6f}"
+
+
+def _diff(a: Optional[float], b: Optional[float]) -> Optional[float]:
+    return None if a is None or b is None else b - a
+
+
+def append_stage_timing(path: Path, volume_idx: int, stamps: dict, durations: dict, commit_end: float) -> None:
+    """One row per committed volume: wall-clock stamps from the watcher/engine (`stamps`, keys as in
+    engine.ResultEnvelope plus `volume_timestamp`), the per-stage durations collected by stages.mark (`durations`)
+    and the derived waits. Missing stamps leave the cell empty."""
+    ev, sub, cs = stamps.get("event_timestamp"), stamps.get("submit_timestamp"), stamps.get("compute_start_timestamp")
+    vt, ce, cm = stamps.get("volume_timestamp"), stamps.get("compute_end_timestamp"), stamps.get("commit_start_timestamp")
+    row = [volume_idx, _fmt(ev), _fmt(sub), _fmt(cs), _fmt(vt), _fmt(ce), _fmt(cm), _fmt(commit_end),
+           _fmt(_diff(ev, sub)), _fmt(_diff(sub, cs)), _fmt(_diff(vt, ce)), _fmt(_diff(ce, cm))]
+    row += [_fmt(durations.get(k)) for k in ("unwarp", "mc", "censor", "reg", "status", "trans", "smooth", "score")]
+    row += [_fmt(_diff(cm, commit_end)), _fmt(_diff(ev, commit_end))]
+    _append(path, STAGE_TIMING_COLUMNS, row)
+
+
 # ----------------------------------------------------------------------------- session_metadata.json
 def read_metadata(path: Path) -> dict:
     if not path.exists():

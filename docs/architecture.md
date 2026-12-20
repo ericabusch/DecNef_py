@@ -57,6 +57,7 @@ zeros or an un-regressed volume.
 | `regressors_rt.csv` | `volume_idx, <regressor names>` |
 | `regression_status_rt.csv` | `volume_idx, fd, dvars, dvars_z, fd_censor, dvars_censor, reg_ready, biopac_missing` |
 | `biopac_timelag.csv`, `biopac_regressors_rx.csv` | physio timing / received regressors |
+| `stage_timing_rt.csv` (with `pipeline.engine.stage_timing`) | `volume_idx, event_timestamp, submit_timestamp, compute_start_timestamp, volume_timestamp, compute_end_timestamp, commit_start_timestamp, commit_end_timestamp, event_to_submit_s, submit_to_compute_s, dicom_s, compute_to_commit_s, unwarp_s, mc_s, censor_s, reg_s, status_s, trans_s, smooth_s, score_s, commit_s, event_to_done_s` — `event_timestamp` is the first inotify/FSEvents event the watcher saw for the scan, so `event_to_submit_s + submit_to_compute_s` is the real queue wait inside the pipeline, separate from the scanner's trigger-to-file latency (`acquisition_speed_rt.csv`) |
 | `session_metadata.json`, `preprocessing_order.json` | metadata, provenance |
 
 Timestamp columns are wall-clock; everything else is deterministic for a

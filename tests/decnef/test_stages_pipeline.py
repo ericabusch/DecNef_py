@@ -140,6 +140,16 @@ def test_process_volume_epi_space_scores_and_labels(tmp_path):
     assert [r["reg_ready"] for r in status] == ["1"] * 4
 
 
+def test_stage_timing_flag_collects_every_stage_duration(tmp_path):
+    lay, dec = make_subject(tmp_path)
+    st = make_state(lay, settings_for(lay, dec, engine={"stage_timing": True}), dec)
+    pipeline.process_volume(st, raw_volume(lay, 1, 100.0), 1, 10.0)
+    assert set(st.timing) == set(stages.STAGE_TIMING_KEYS) and all(v >= 0 for v in st.timing.values())
+    st_off = make_state(lay, settings_for(lay, dec), dec)
+    pipeline.process_volume(st_off, raw_volume(lay, 1, 100.0), 1, 11.0)   # fresh stub volreg: volume 1 again
+    assert st_off.timing is None
+
+
 def test_scoring_off_yields_ticks(tmp_path):
     lay, dec = make_subject(tmp_path, decoder=False)
     settings = settings_for(lay, None)

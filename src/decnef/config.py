@@ -105,6 +105,7 @@ class EngineConfig:
     commit_wait_timeout_s: float = 1.0
     max_retries: int = 3
     rt_max_scan_length: int = 2000
+    stage_timing: bool = False          # write stage_timing_rt.csv: inotify event -> submit -> dcm2niix -> each ordered stage
 
 
 @dataclass

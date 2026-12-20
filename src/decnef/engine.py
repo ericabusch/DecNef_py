@@ -34,6 +34,12 @@ class ResultEnvelope:
     error: Optional[str] = None
     traceback_text: Optional[str] = None
     attempts: int = 0
+    # stage timing (filled by the engine; None when unknown)
+    event_timestamp: Optional[float] = None         # first filesystem event for the scan (watcher)
+    submit_timestamp: Optional[float] = None        # engine.submit()
+    compute_start_timestamp: Optional[float] = None # a pool worker picked the scan up
+    compute_end_timestamp: Optional[float] = None   # compute returned (after retries)
+    commit_start_timestamp: Optional[float] = None  # ordered commit began
 
 
 class OrderedEngine:
@@ -61,7 +67,8 @@ class OrderedEngine:
         self.failed: int = 0
 
     # ---- submission
-    def submit(self, path: Path, scan: int) -> None:
+    def submit(self, path: Path, scan: int, event_timestamp: Optional[float] = None) -> None:
+        submit_ts = time.time()
         with self._lock:
             if scan in self._inflight or scan <= self.last_committed_scan:
                 return
@@ -70,7 +77,7 @@ class OrderedEngine:
             self._scan_first_seen.setdefault(scan, time.time())
             if self._next_scan_to_commit is None:
                 self._advance_locked()      # honours scans the watcher has seen but not yet submitted
-        fut = self._executor.submit(self._compute_with_retries, path, scan)
+        fut = self._executor.submit(self._compute_with_retries, path, scan, event_timestamp, submit_ts)
         fut.add_done_callback(self._on_compute_done)
 
     def note_pending(self, scans: set[int]) -> None:
@@ -81,20 +88,28 @@ class OrderedEngine:
             for s in scans:                     # the commit-wait timeout counts from when a scan was first seen
                 self._scan_first_seen.setdefault(s, now)
 
-    def _compute_with_retries(self, path: Path, scan: int) -> ResultEnvelope:
+    def _compute_with_retries(self, path: Path, scan: int, event_timestamp: Optional[float] = None,
+                              submit_timestamp: Optional[float] = None) -> ResultEnvelope:
         err_txt = tb_txt = None
+        start_ts = time.time()
+
+        def stamp(env: ResultEnvelope) -> ResultEnvelope:
+            env.event_timestamp, env.submit_timestamp = event_timestamp, submit_timestamp
+            env.compute_start_timestamp, env.compute_end_timestamp = start_ts, time.time()
+            return env
+
         for attempt in range(1, self.max_retries + 1):
             try:
                 env = self._compute(path, scan, scan)
                 env.attempts = attempt
-                return env
+                return stamp(env)
             except Exception as exc:
                 err_txt = str(exc)
                 tb_txt = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
                 log.warning("[ENGINE] compute retry scan=%s attempt=%s/%s: %s", scan, attempt, self.max_retries, exc)
                 time.sleep(COMPUTE_RETRY_SLEEP_S)
-        return ResultEnvelope(scan=scan, volume_idx=scan, dicom_path=path, volume_timestamp=time.time(), success=False,
-                              error=err_txt or "unknown compute failure", traceback_text=tb_txt, attempts=self.max_retries)
+        return stamp(ResultEnvelope(scan=scan, volume_idx=scan, dicom_path=path, volume_timestamp=time.time(), success=False,
+                                    error=err_txt or "unknown compute failure", traceback_text=tb_txt, attempts=self.max_retries))
 
     # ---- ordering
     def _on_compute_done(self, future) -> None:
@@ -142,6 +157,7 @@ class OrderedEngine:
             self._commit_one(env)
 
     def _commit_one(self, env: ResultEnvelope) -> None:
+        env.commit_start_timestamp = time.time()
         try:
             self._commit(env)
             if env.success:

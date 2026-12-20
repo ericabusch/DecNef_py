@@ -157,6 +157,28 @@ def test_incoming_watcher_handles_created_closed_and_moved_events(tmp_path):
     w.on_closed(FileClosedEvent(str(tmp_path / "001_000004_000002.dcm")))          # duplicate: ignored
     w.on_moved(FileMovedEvent(str(tmp_path / "a"), str(tmp_path / "001_000005_000001.dcm")))   # other run: ignored
     assert w.next_pending()[0] == 1 and w.next_pending()[0] == 2 and w.next_pending() is None
+    assert w.event_timestamp(1) is not None and w.event_timestamp(2) is not None and w.event_timestamp(3) is None
+    assert w.event_timestamp(1) >= w.event_timestamp(2)        # 1 was moved in after 2 was created
+
+
+def test_stage_timing_row_has_every_column_and_derived_waits(tmp_path):
+    import csv
+
+    from decnef import outputs
+
+    path = tmp_path / "stage_timing_rt.csv"
+    stamps = {"event_timestamp": 10.0, "submit_timestamp": 10.1, "compute_start_timestamp": 10.2, "volume_timestamp": 10.2,
+              "compute_end_timestamp": 10.3, "commit_start_timestamp": 10.35}
+    outputs.append_stage_timing(path, 7, stamps, {"unwarp": 0.01, "mc": 0.05, "score": 0.002}, commit_end=10.5)
+    outputs.append_stage_timing(path, 8, {}, {}, commit_end=11.0)       # startup-listed volume: no event stamp
+    rows = list(csv.DictReader(open(path)))
+    assert list(rows[0]) == outputs.STAGE_TIMING_COLUMNS
+    r = rows[0]
+    assert abs(float(r["event_to_submit_s"]) - 0.1) < 1e-6 and abs(float(r["submit_to_compute_s"]) - 0.1) < 1e-6
+    assert abs(float(r["dicom_s"]) - 0.1) < 1e-6 and abs(float(r["compute_to_commit_s"]) - 0.05) < 1e-6
+    assert abs(float(r["commit_s"]) - 0.15) < 1e-6 and abs(float(r["event_to_done_s"]) - 0.5) < 1e-6
+    assert r["mc_s"] == "0.050000" and r["censor_s"] == ""
+    assert rows[1]["event_timestamp"] == "" and rows[1]["event_to_done_s"] == "" and rows[1]["commit_end_timestamp"] == "11.000000"
 
 
 def test_cli_reads_arguments_from_a_file(tmp_path):

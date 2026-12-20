@@ -71,6 +71,7 @@ class IncomingWatcher(FileSystemEventHandler):
         self._pending: queue.PriorityQueue = queue.PriorityQueue()
         self._pending_scans: set[int] = set()
         self._seen_scans: set[int] = set()
+        self._event_ts: dict[int, float] = {}   # first filesystem event per scan (stage timing)
         self._online = False
         self._run_started = False
         self._on_first_online_volume = on_first_online_volume
@@ -104,6 +105,7 @@ class IncomingWatcher(FileSystemEventHandler):
                 self._on_first_online_volume()
         if scan in self._seen_scans or scan in self._pending_scans:
             return
+        self._event_ts[scan] = time.time()
         self._pending.put((scan, path))
         self._pending_scans.add(scan)
 
@@ -115,6 +117,10 @@ class IncomingWatcher(FileSystemEventHandler):
         self._pending_scans.discard(scan)
         self._seen_scans.add(scan)
         return scan, path
+
+    def event_timestamp(self, scan: int) -> Optional[float]:
+        """Wall-clock time of the first `created`/`closed`/`moved` event (or startup listing) for `scan`."""
+        return self._event_ts.get(int(scan))
 
     @property
     def pending_scans(self) -> set[int]:

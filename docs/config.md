@@ -60,6 +60,7 @@ pipeline:
     commit_wait_timeout_s: 1.0     # skip a scan that was seen but never arrived, once a newer one is ready
     max_retries: 3                 # dcm2niix retries
     rt_max_scan_length: 2000
+    stage_timing: false            # write stage_timing_rt.csv (filesystem event -> dcm2niix -> every ordered stage)
   truncate_t1_to_epi_fov: true     # used by the rs_pca plugin's T1 reference
   truncate_t1_padding_vox: 2
 

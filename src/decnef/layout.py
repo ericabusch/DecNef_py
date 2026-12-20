@@ -202,6 +202,10 @@ class RunLayout:
     def biopac_regressors_csv(self) -> Path:
         return self.run_dir / "biopac_regressors_rx.csv"
 
+    @property
+    def stage_timing_csv(self) -> Path:
+        return self.run_dir / "stage_timing_rt.csv"
+
     def other_run(self, run: str) -> "RunLayout":
         """Same subject/day, another run (e.g. the z-score reference run)."""
         return RunLayout(self.base_data, self.sub, self.day, str(run), self.incoming_root, self.ap_block, self.pa_block)

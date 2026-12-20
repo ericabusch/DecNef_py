@@ -212,7 +212,9 @@ def build_state(settings: Settings, layout: RunLayout, decoder_template: Optiona
 
 # ----------------------------------------------------------------------------- per volume
 def process_volume(state: RunState, raw_nii: Path, volume_idx: int, volume_timestamp: float) -> dict:
-    """All ordered stages for one volume. Returns the queue message (kind/source added by the caller)."""
+    """All ordered stages for one volume. Returns the queue message (kind/source added by the caller).
+    With `pipeline.engine.stage_timing` the per-stage durations are left in `state.timing`."""
+    state.timing = {} if state.settings.pipeline.engine.stage_timing else None
     img = unwarp_stage(state, raw_nii, volume_idx)
     mc_img, mc_nii, fd_value, fd_to_save = motion_stage(state, img, volume_idx)
     fd_censor, dvars_censor = censor_stage(state, np.asanyarray(mc_img.dataobj), volume_idx, fd_value, fd_to_save)
@@ -275,6 +277,10 @@ def run_pipeline(settings: Settings, layout: RunLayout, score_queue=None, stop_e
             put({"kind": "error", "volume_idx": env.volume_idx, "timestamp": time.time(), "error": f"{type(exc).__name__}: {exc}"})
             env.success = False
             return
+        if state.timing is not None:
+            stamps = {k: getattr(env, k) for k in ("event_timestamp", "submit_timestamp", "compute_start_timestamp",
+                                                   "volume_timestamp", "compute_end_timestamp", "commit_start_timestamp")}
+            outputs.append_stage_timing(layout.stage_timing_csv, env.volume_idx, stamps, state.timing, time.time())
         viewer.publish(env.volume_idx, stream_path(state, settings.qc.stream_kind, env.raw_nii, env.volume_idx,
                                                    Path(message["score_input"]) if "score_input" in message else None))
         message.pop("score_input", None)
@@ -306,7 +312,7 @@ def run_pipeline(settings: Settings, layout: RunLayout, score_queue=None, stop_e
             if item is None:
                 break
             engine.note_pending(watcher.pending_scans)
-            engine.submit(item[1], item[0])
+            engine.submit(item[1], item[0], event_timestamp=watcher.event_timestamp(item[0]))
             moved = True
         engine.note_pending(watcher.pending_scans)
         engine.drain()

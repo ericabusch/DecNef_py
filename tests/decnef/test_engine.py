@@ -41,6 +41,29 @@ def test_commits_in_scan_order_even_when_compute_finishes_out_of_order():
     eng.shutdown()
 
 
+def test_envelopes_carry_event_submit_compute_and_commit_stamps():
+    seen = []
+    eng = _engine(seen, fail_scans=(2,), max_workers=2, max_retries=1)
+    envs = {}
+    orig_commit = eng._commit
+
+    def commit(env):
+        envs[env.scan] = env
+        orig_commit(env)
+
+    eng._commit = commit
+    t_event = time.time() - 1.0
+    eng.submit(Path("1.dcm"), 1, event_timestamp=t_event)
+    eng.submit(Path("2.dcm"), 2)
+    _wait(eng, 2, seen)
+    ok, failed = envs[1], envs[2]
+    assert ok.event_timestamp == t_event and failed.event_timestamp is None
+    for env in (ok, failed):
+        assert env.submit_timestamp <= env.compute_start_timestamp <= env.compute_end_timestamp <= env.commit_start_timestamp
+    assert ok.compute_start_timestamp <= ok.volume_timestamp <= ok.compute_end_timestamp
+    eng.shutdown()
+
+
 def test_compute_failure_is_committed_as_failed_envelope_after_retries():
     log = []
     eng = _engine(log, fail_scans={2}, max_workers=2, max_retries=2, commit_wait_timeout_s=5.0)

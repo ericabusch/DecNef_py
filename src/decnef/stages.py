@@ -38,6 +38,15 @@ def log_step(stage: str, volume_idx: int, extra: str = "", start_t: Optional[flo
     log.info("[%s] vol %05d %s%s", stage, volume_idx, extra, dt)
 
 
+STAGE_TIMING_KEYS = ["unwarp", "mc", "censor", "reg", "status", "trans", "smooth", "score"]
+
+
+def mark(state: "RunState", key: str, t0: float) -> None:
+    """Record a stage duration when `pipeline.engine.stage_timing` is on (state.timing is a dict)."""
+    if state.timing is not None:
+        state.timing[key] = time.time() - t0
+
+
 # ----------------------------------------------------------------------------- helpers (unchanged numerics)
 def fd_from_rtpspy_delta(delta: np.ndarray, radius_mm: float) -> float:
     """Power-style FD from RTPSpy [roll, pitch, yaw (deg), dS, dL, dP (mm)] deltas."""
@@ -183,6 +192,7 @@ class RunState:
     last_dvars_z: float = float("nan")
     biopac_timelag_sum: float = 0.0
     biopac_timelag_count: int = 0
+    timing: Optional[dict] = None               # per-stage durations of the volume being committed (stage_timing)
 
 
 # ----------------------------------------------------------------------------- stages
@@ -209,6 +219,7 @@ def unwarp_stage(state: RunState, raw_nii: Path, volume_idx: int) -> nib.Nifti1I
     if s.fieldmap.save_intermediate_unwarped:
         nib.save(img, str(out_path))
     log_step("FMAP", volume_idx, start_t=t0)
+    mark(state, "unwarp", t0)
     return img
 
 
@@ -237,12 +248,14 @@ def motion_stage(state: RunState, img: nib.Nifti1Image, volume_idx: int) -> tupl
     fd_to_save = float("nan") if volume_idx <= s.skip_first_trs else fd_value
     outputs.append_fd(lay.fd_csv, volume_idx, fd_to_save)
     log_step("MC", volume_idx, f"FD={fd_to_save:.4f}" if np.isfinite(fd_to_save) else "FD=NaN (skipped TR)", start_t=t0)
+    mark(state, "mc", t0)
     return mc_img, mc_nii, fd_value, fd_to_save
 
 
 def censor_stage(state: RunState, mc_data: np.ndarray, volume_idx: int, fd_value: float, fd_to_save: float) -> tuple[int, int]:
     """FD and DVARS censor flags (+1 TR), DVARS history and dvars_rt.csv. Returns (fd_censor, dvars_censor)."""
     c, lay = state.settings.pipeline.censor, state.layout
+    t0 = time.time()
     fd_censor = dvars_censor = 0
     if c.fd.enable:
         hit_fd = np.isfinite(fd_to_save) and (fd_value > c.fd.thr)
@@ -273,6 +286,7 @@ def censor_stage(state: RunState, mc_data: np.ndarray, volume_idx: int, fd_value
             state.dvars_hist.append(0.0)
             state.last_dvars_val = state.last_dvars_z = float("nan")
     state.prev_mc_for_dvars = mc_data.copy()
+    mark(state, "censor", t0)
     return fd_censor, dvars_censor
 
 
@@ -295,6 +309,7 @@ def regression_stage(state: RunState, mc_img: nib.Nifti1Image, volume_idx: int, 
         reg_ready = True
         nib.save(nib.Nifti1Image(cleaned, mc_img.affine), str(reg_nii))
         log_step("REG", volume_idx, "skipped (voxel-normalized)", start_t=t0)
+    mark(state, "reg", t0)
     return reg_nii, reg_ready
 
 
@@ -302,6 +317,7 @@ def status_stage(state: RunState, volume_idx: int, fd_to_save: float, fd_censor:
                  reg_ready: bool, volume_timestamp: float) -> None:
     """regression_status_rt.csv (+ biopac_timelag.csv when enabled)."""
     lay = state.layout
+    t0 = time.time()
     biopac_missing = state.physio.was_missing(volume_idx) if state.physio is not None else False
     outputs.append_regression_status(lay.regression_status_csv, volume_idx, fd_to_save, state.last_dvars_val,
                                      state.last_dvars_z, fd_censor, dvars_censor, reg_ready, biopac_missing)
@@ -313,6 +329,7 @@ def status_stage(state: RunState, volume_idx: int, fd_to_save: float, fd_censor:
             state.biopac_timelag_count += 1
             outputs.append_biopac_timelag(lay.biopac_timelag_csv, volume_idx, trigger_ts, volume_timestamp, timelag,
                                           state.biopac_timelag_sum / state.biopac_timelag_count)
+    mark(state, "status", t0)
 
 
 def _warp(state: RunState, src: Path, dst: Path, transforms: list) -> None:
@@ -334,6 +351,7 @@ def transform_stage(state: RunState, reg_nii: Path, mc_nii: Path, volume_idx: in
     want_orig = state.settings.decoder.enable_original_score
     if s.analysis_space == "epi":
         log_step("TRANS", volume_idx, "skipped (EPI space)", start_t=t0)
+        mark(state, "trans", t0)
         return reg_nii, (mc_nii if want_orig else None)
     space = s.analysis_space
     transforms = [lay.epi2t1_composite] if space == "t1" else [lay.t1_to_mni_warp, lay.epi2t1_composite]
@@ -349,17 +367,21 @@ def transform_stage(state: RunState, reg_nii: Path, mc_nii: Path, volume_idx: in
         orig_dst = lay.space_nii(space, volume_idx, original=True)
         _warp(state, mc_nii, orig_dst, transforms)
     log_step("TRANS", volume_idx, f"warp->{space.upper()}", start_t=t0)
+    mark(state, "trans", t0)
     return dst, orig_dst
 
 
 def smooth_stage(state: RunState, score_input: Path, score_input_orig: Optional[Path], volume_idx: int) -> tuple[Path, Optional[Path]]:
     """Final masking / normalized Gaussian smoothing into smooth/ or masked/ (no-op without a smoother)."""
+    t0 = time.time()
     if state.smoother is None:
+        mark(state, "smooth", t0)
         return score_input, score_input_orig
     kind = state.smoother.output_kind
     lay = state.layout
     out = smooth_file(state.smoother, score_input, lay.final_nii(kind, volume_idx))
     out_orig = smooth_file(state.smoother, score_input_orig, lay.final_nii(kind, volume_idx, original=True)) if score_input_orig else None
+    mark(state, "smooth", t0)
     return out, out_orig
 
 
@@ -386,4 +408,5 @@ def score_stage(state: RunState, score_input: Path, score_input_orig: Optional[P
         outputs.append_score_z(lay.scores_z_csv, volume_idx, timestamp, raw_score, z_score, stats, reg_ready=reg_ready)
         message["score_z"] = z_score
     log_step("SCORE", volume_idx, f"raw={raw_score:.4f}" + (f" z={message['score_z']:.4f}" if "score_z" in message else ""), start_t=t0)
+    mark(state, "score", t0)
     return message
