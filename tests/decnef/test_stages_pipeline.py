@@ -50,7 +50,8 @@ def make_subject(tmp_path, with_calibration=True, decoder=True):
         native.mkdir()
         for name in ("AP", "PA"):
             calibration.save_native_mean(fm / f"{name}.nii", native / f"{name}_mean.nii")
-        nib.save(nib.Nifti1Image(np.zeros(SHAPE, dtype=np.float32), aff), field)
+        fshape = (SHAPE[0], SHAPE[1] + 1, SHAPE[2])        # PyHySCO's staggered grid: +1 along the PE axis (j)
+        nib.save(nib.Nifti1Image(np.zeros(fshape, dtype=np.float32), aff), field)
         manifest.write_text(json.dumps(calibration.calibration_spec(fm / "AP.nii", fm / "PA.nii")))
     dec = None
     if decoder:

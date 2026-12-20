@@ -17,6 +17,7 @@ import json
 from fmri_rt_preproc.native_fieldmap import (
     PIPELINE_ORDER, native_paths, calibration_spec, load_calibration,
     save_native_mean, require_same_grid, validate_bold, source_identity,
+    validate_native_field, write_manifest,
 )
 
 from fmri_rt_preproc.pyhysco_apply import apply_pyhysco_fieldmap
@@ -240,6 +241,7 @@ class FMRIRealtimePreprocessor:
         folder.mkdir(parents=True, exist_ok=True)
         if manifest.exists() and all(p.exists() for p in (field, folder / "AP_mean.nii", folder / "PA_mean.nii")):
             if json.loads(manifest.read_text()) == spec:
+                validate_native_field(self.fmap_dir, spec["phase_encoding_axis"])   # refuse a folding field
                 return
         if manifest.exists():
             manifest.unlink()  # An interrupted build must never appear complete.
@@ -250,7 +252,8 @@ class FMRIRealtimePreprocessor:
         self._run_ap_pa_pyhysco(ap_mean, pa_mean, output_stem="pyhysco_native")
         if not field.exists():
             raise FileNotFoundError(f"PyHySCO did not produce {field}")
-        manifest.write_text(json.dumps(spec, indent=2))
+        validate_native_field(self.fmap_dir, spec["phase_encoding_axis"])
+        write_manifest(manifest, spec)
 
     def _is_current_output(self, out_path: Path, inputs: list[Path]) -> bool:
         if not out_path.exists():

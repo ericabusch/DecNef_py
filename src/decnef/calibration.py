@@ -11,6 +11,7 @@ the PyHySCO estimation script with the same parameters.
 """
 import gzip
 import json
+from functools import lru_cache
 import logging
 import os
 import shutil
@@ -96,12 +97,69 @@ def fieldmap_ready(pair_dir) -> bool:
     return all(p.exists() for p in (field, manifest, folder / "AP_mean.nii", folder / "PA_mean.nii"))
 
 
+FIELD_INVALID_HINT = (
+    "Prepare this subject/day again in a fresh directory: the EPI reference and transforms were built "
+    "with this field. Existing files were not changed."
+)
+
+
+def _file_key(path):
+    identity = source_identity(path)
+    return identity["path"], identity["size"], identity["mtime_ns"]
+
+
+@lru_cache(maxsize=32)
+def _validate_field_cached(field_key, ap_key, pa_key, phase_encoding_axis):
+    """Check a saved PyHySCO field once per file identity (path, size, mtime), for both PE polarities.
+
+    The field is stored on a staggered grid (one extra sample along the PE axis); its spacing comes from
+    the AP/PA prototype. Valid means finite with |Db| < 1, i.e. both Jacobians 1+Db and 1-Db positive
+    (no folding). Checked in float64; the runtime applier repeats the check in its own float32 precision.
+    Ported from upstream 3255b60 (K-Demin/DecNef_py), without its estimator-version stamp: a field that
+    passes is kept, so existing calibrations stay usable.
+    """
+    ap, pa = nib.load(ap_key[0]), nib.load(pa_key[0])
+    require_same_grid(pa, ap)
+    axis = int(phase_encoding_axis) - 1
+    if len(ap.shape) != 3 or axis not in (0, 1, 2):
+        raise ValueError("Native calibration requires a 3D prototype and a valid PE axis.")
+    field = np.asarray(nib.load(field_key[0]).dataobj, dtype=np.float64)
+    shape = list(ap.shape)
+    shape[axis] += 1
+    if field.shape != tuple(shape):
+        raise ValueError(f"Native PyHySCO field has the wrong staggered shape {field.shape} (expected {tuple(shape)}). "
+                         + FIELD_INVALID_HINT)
+    spacing = float(np.linalg.norm(ap.affine[:3, axis]))
+    if not np.isfinite(spacing) or spacing <= 0 or not np.isfinite(field).all():
+        raise ValueError("Native PyHySCO field or its PE spacing is nonfinite/invalid. " + FIELD_INVALID_HINT)
+    derivative = np.diff(field, axis=axis) / spacing
+    if not np.isfinite(derivative).all() or np.any(np.abs(derivative) >= 1):
+        raise ValueError("Native PyHySCO field folds the image: nonfinite or nonpositive AP/PA Jacobians "
+                         "(both 1+Db and 1-Db must be > 0). " + FIELD_INVALID_HINT)
+    return {"min_ap_jacobian": float(np.min(1 + derivative)), "min_pa_jacobian": float(np.min(1 - derivative))}
+
+
+def validate_native_field(pair_dir, phase_encoding_axis):
+    """Whole-field validity check of the saved calibration field (cached; no brain mask involved)."""
+    folder, field, _ = native_paths(pair_dir)
+    return _validate_field_cached(_file_key(field), _file_key(folder / "AP_mean.nii"),
+                                  _file_key(folder / "PA_mean.nii"), int(phase_encoding_axis))
+
+
+def write_manifest(manifest, spec):
+    """Publish calibration.json atomically, so an interrupted write never looks complete."""
+    temporary = Path(manifest).with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(spec, indent=2))
+    temporary.replace(manifest)
+
+
 def load_calibration(pair_dir):
     folder, field, manifest = native_paths(pair_dir)
     spec = json.loads(manifest.read_text())
     expected = calibration_spec(find_source(pair_dir, "AP"), find_source(pair_dir, "PA"))
     if spec != expected or not all(p.exists() for p in (field, folder / "AP_mean.nii", folder / "PA_mean.nii")):
         raise ValueError("Native calibration is stale or incomplete; rebuild the selected pair.")
+    validate_native_field(pair_dir, spec["phase_encoding_axis"])
     return spec
 
 
@@ -130,6 +188,7 @@ def build_native_calibration(pair_dir, max_iter: int = 50, log_=log) -> dict:
     folder.mkdir(parents=True, exist_ok=True)
     ap_mean, pa_mean = folder / "AP_mean.nii", folder / "PA_mean.nii"
     if manifest.exists() and all(p.exists() for p in (field, ap_mean, pa_mean)) and json.loads(manifest.read_text()) == spec:
+        validate_native_field(pair_dir, spec["phase_encoding_axis"])   # refuse a folding field
         return spec
     if manifest.exists():
         manifest.unlink()                      # an interrupted build must never look complete
@@ -150,7 +209,8 @@ def build_native_calibration(pair_dir, max_iter: int = 50, log_=log) -> dict:
             shutil.copyfileobj(f_in, f_out)
     if not field.exists():
         raise FileNotFoundError(f"PyHySCO did not produce {field}")
-    manifest.write_text(json.dumps(spec, indent=2))
+    validate_native_field(pair_dir, spec["phase_encoding_axis"])
+    write_manifest(manifest, spec)
     log_.info("[FMAP] native calibration built: %s", folder)
     return spec
 

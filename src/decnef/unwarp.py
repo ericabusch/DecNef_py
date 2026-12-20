@@ -51,6 +51,8 @@ def _load_internal_fieldmap(fieldmap_path: Path, data_obj: DataObject) -> torch.
             "PyHySCO fieldmap shape does not match target EPI geometry. "
             f"Expected {expected_external_shape}, got {tuple(field.shape)}."
         )
+    if not torch.isfinite(field).all().item():
+        raise ValueError("PyHySCO field contains nonfinite values; re-estimate the calibration in a fresh preparation directory.")
 
     internal_perm = _inverse_permutation(data_obj.p)
     return field.permute(internal_perm).contiguous()
@@ -180,6 +182,13 @@ class PreloadedApplier:
         # Precompute deformation and Jacobian terms from fixed fieldmap.
         bc = self.corr_obj.A.mat_mul(self.fieldmap_internal)
         dbc = self.corr_obj.D.mat_mul(self.fieldmap_internal)
+        # Both polarities, in the float32 precision that modulates BOLD (a field just inside the float64
+        # bound can round onto it). Once, when the grid is built; not per volume. (upstream 3255b60)
+        if not torch.isfinite(dbc).all().item() or torch.any(torch.abs(dbc) >= 1).item():
+            raise ValueError(
+                "PyHySCO field has nonfinite or nonpositive AP/PA Jacobians in runtime precision "
+                "(both 1+Db and 1-Db must be > 0). Re-estimate the calibration and rebuild the dependent "
+                "references/transforms in a fresh preparation directory.")
         jac = (1.0 + dbc).reshape(m).contiguous()
         xt = (self.corr_obj.xc + bc).reshape(m)
 
