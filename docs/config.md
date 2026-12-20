@@ -65,6 +65,8 @@ pipeline:
   truncate_t1_padding_vox: 2
   registration_threads: 1          # preparation only (run_preproc.py --settings-file): ITK threads for the epi->T1
                                    # antsRegistration. 1 gives the same transform every time; more is faster but not repeatable
+  registration_mode: full_brain    # full_brain | partial_epi: EPI covering a slab, not the whole brain (docs/partial_epi.md)
+  partial_epi_syn: false           # partial_epi only: SyN refinement after the linear fit
 
 physio:                            # BIOPAC RetroTS regressors (old biopac_*; enable was true by default, now false)
   enable: false

@@ -41,10 +41,15 @@ class MaskedGaussianSmoother:
         return gaussian_filter(data, sigma=self.sigma, output=output,
                                mode="constant", cval=0., truncate=4.)
 
-    def apply(self, data):
+    def apply(self, data, support_mask=None):
+        """One volume. `support_mask` (optional, partial-EPI coverage): voxels this volume actually covers.
+        Uncovered voxels are left out of the Gaussian numerator and of its normalization and stay zero.
+        Without it the original fixed-mask computation runs unchanged."""
         data = np.asarray(data)
         if data.shape != self.mask.shape:
             raise ValueError("Smoothing data and mask shapes differ.")
+        if support_mask is not None:
+            return self._apply_with_support(data, support_mask)
         values = data[self.mask]
         if not np.isfinite(values).all():
             raise ValueError("Nonfinite values inside smoothing mask.")
@@ -56,6 +61,39 @@ class MaskedGaussianSmoother:
         result = self.filtered[self.mask] / self.denominator
         result[self.bad] = values[self.bad]
         self.output[self.mask] = result
+        return self.output
+
+    def _apply_with_support(self, data, support_mask):
+        """Normalized convolution restricted to mask & support (upstream 71381f0). Support is geometric
+        (from the motion and the transforms), never inferred from intensities: residuals can be 0 or < 0."""
+        support = np.asarray(support_mask)
+        if support.shape != self.mask.shape:
+            raise ValueError("Smoothing support and mask shapes differ.")
+        if support.dtype.kind != "b" and (support.dtype.kind not in "iuf" or not np.isfinite(support).all()
+                                          or not np.all((support == 0) | (support == 1))):
+            raise ValueError("Smoothing support mask must be finite and binary (0/1).")
+        active = self.mask & support.astype(bool)
+        values = data[active]
+        if not np.isfinite(values).all():
+            raise ValueError("Nonfinite values inside smoothing mask.")
+        self.output.fill(0.)
+        if self.output_kind == "masked" or values.size == 0:
+            self.output[active] = values
+            return self.output
+        if np.array_equal(active, self.mask):
+            bad, denominator = self.bad, self.denominator
+        else:
+            self.buffer.fill(0.)
+            self.buffer[active] = 1.
+            density = self._filter(self.buffer)[active]
+            bad = density < 1e-6
+            denominator = np.where(bad, 1., density)
+        self.buffer.fill(0.)
+        self.buffer[active] = values
+        self._filter(self.buffer, output=self.filtered)
+        result = self.filtered[active] / denominator
+        result[bad] = values[bad]
+        self.output[active] = result
         return self.output
 
 
@@ -74,12 +112,12 @@ def prepare_smoother(layout, fwhm_mm, analysis_space, final_reference, run_comma
     return processor
 
 
-def smooth_file(smoother, source, destination):
-    """Save atomically: consumers poll for complete per-volume files."""
+def smooth_file(smoother, source, destination, support_mask=None):
+    """Save atomically: consumers poll for complete per-volume files. `support_mask`: see apply()."""
     img = nib.load(str(source))
     if img.shape != smoother.mask.shape or not np.allclose(img.affine, smoother.affine, atol=1e-4, rtol=0):
         raise ValueError("Final BOLD and smoothing mask grids differ.")
-    data = smoother.apply(np.asarray(img.dataobj))
+    data = smoother.apply(np.asarray(img.dataobj), support_mask=support_mask)
     destination = Path(destination)
     temporary = destination.with_name("." + destination.name)
     try:

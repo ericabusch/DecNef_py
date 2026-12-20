@@ -9,7 +9,8 @@ import run_preproc
 
 def test_defaults_without_a_settings_file():
     assert run_preproc.load_prep_settings(None) == {"fieldmap_method": "pyhysco", "epi_phase_encoding": "PA",
-                                                    "registration_threads": 1}
+                                                    "registration_threads": 1, "registration_mode": "full_brain",
+                                                    "partial_epi_syn": False}
 
 
 def test_legacy_json_settings(tmp_path):
@@ -37,7 +38,8 @@ def test_lab_configs_are_read(tmp_path):
 
 
 @pytest.mark.parametrize("payload", [{"epi_phase_encoding": "LR"}, {"fieldmap_method": "topup"},
-                                     {"registration_threads": 0}, {"registration_threads": True}])
+                                     {"registration_threads": 0}, {"registration_threads": True},
+                                     {"registration_mode": "slab"}, {"partial_epi_syn": "yes"}])
 def test_invalid_values_are_rejected(tmp_path, payload):
     f = tmp_path / "bad.json"
     f.write_text(json.dumps(payload))
@@ -92,6 +94,7 @@ def test_epi_to_t1_registration_uses_the_configured_itk_threads(tmp_path, monkey
     monkeypatch.setattr(P, "run", lambda cmd, *a, **k: calls.append(cmd))
     pipe = object.__new__(P.FMRIRealtimePreprocessor)
     pipe.anat_dir, pipe.trans_dir = tmp_path / "anat", tmp_path / "trans"
+    pipe.registration_mode, pipe.partial_epi_syn = "full_brain", False
     for threads, expected in ((1, "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=1\n"), (6, "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=6\n")):
         pipe.registration_threads = threads
         pipe._register_epi_to_t1(tmp_path, tmp_path / "epi_mean.nii", tmp_path / "epi_mask.nii")

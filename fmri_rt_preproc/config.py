@@ -23,6 +23,8 @@ class SubjectDayConfig:
     fieldmap_method: str = "pyhysco"
     epi_phase_encoding: str = "PA"
     registration_threads: int = 1     # ITK threads for epi->T1 antsRegistration; 1 = repeatable fits
+    registration_mode: str = "full_brain"   # full_brain | partial_epi (docs/partial_epi.md)
+    partial_epi_syn: bool = False
     project_root = Path(__file__).resolve().parents[1]
     decoder_template = project_root / "decoders" / "rweights_NSF_grouppred_cvpcrTMP_nonzeros.nii"
 
@@ -49,6 +51,8 @@ class SubjectDayConfig:
             fieldmap_method=cfg.get("fieldmap_method", "pyhysco"),
             epi_phase_encoding=cfg.get("epi_phase_encoding", "PA"),
             registration_threads=int(cfg.get("registration_threads", 1)),
+            registration_mode=cfg.get("registration_mode", "full_brain"),
+            partial_epi_syn=bool(cfg.get("partial_epi_syn", False)),
         )
 
     @classmethod
@@ -199,6 +203,8 @@ class SubjectDayConfig:
             "fieldmap_method": self.fieldmap_method,
             "epi_phase_encoding": self.epi_phase_encoding,
             "registration_threads": self.registration_threads,
+            "registration_mode": self.registration_mode,
+            "partial_epi_syn": self.partial_epi_syn,
             "ap_file": str(self.ap_file.relative_to(root)),
             "pa_file": str(self.pa_file.relative_to(root)),
             "fieldmap_dir": str((self.fieldmap_dir or self.ap_file.parent).relative_to(root)),

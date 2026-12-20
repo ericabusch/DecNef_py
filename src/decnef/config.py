@@ -125,6 +125,8 @@ class PipelineConfig:
     truncate_t1_to_epi_fov: bool = True    # used by the rs_pca plugin's T1 reference
     truncate_t1_padding_vox: int = 2
     registration_threads: int = 1          # preparation (run_preproc.py): ITK threads for epi->T1 ANTs; 1 = repeatable
+    registration_mode: str = "full_brain"  # full_brain | partial_epi (slab EPI: slab-aware registration + per-volume coverage)
+    partial_epi_syn: bool = False          # partial_epi only: SyN refinement after the linear T1->slab fit
 
 
 @dataclass
@@ -182,6 +184,7 @@ class Settings:
 PHYS_REG_COUNTS = {"RICOR8": 8, "RVT5": 5, "RVT+RICOR13": 13}
 _CHOICES = {
     "pipeline.analysis_space": {"epi", "t1", "mni"},
+    "pipeline.registration_mode": {"full_brain", "partial_epi"},
     "pipeline.mask.analysis_mask": {"whole_brain", "cortical_gm", "custom"},
     "pipeline.mask.space": {"final", "epi", "t1", "mni"},
     "pipeline.fieldmap.method": {"pyhysco", "ants"},
@@ -261,6 +264,7 @@ def _validate(s: Settings) -> Settings:
             raise ConfigError(f"{dotted}: {value!r} not in {sorted(allowed)}")
 
     s.pipeline.analysis_space = s.pipeline.analysis_space.lower()
+    s.pipeline.registration_mode = s.pipeline.registration_mode.lower()
     s.pipeline.mask.analysis_mask = s.pipeline.mask.analysis_mask.lower()
     s.pipeline.mask.space = s.pipeline.mask.space.lower()
     s.pipeline.fieldmap.method = s.pipeline.fieldmap.method.lower()
@@ -279,6 +283,8 @@ def _validate(s: Settings) -> Settings:
         raise ConfigError("pipeline.smoothing_fwhm_mm must be finite and >= 0")
     if p.voxel_norm_ref_volumes < 1:
         raise ConfigError("pipeline.voxel_norm_ref_volumes must be >= 1")
+    if p.partial_epi_syn and p.registration_mode != "partial_epi":
+        raise ConfigError("pipeline.partial_epi_syn requires pipeline.registration_mode=partial_epi")
     if p.registration_threads < 1:
         raise ConfigError("pipeline.registration_threads must be >= 1")
     if p.skip_first_trs < 0:
@@ -427,6 +433,8 @@ _LEGACY_MAP = {
     "truncate_t1_to_epi_fov": "pipeline.truncate_t1_to_epi_fov",
     "truncate_t1_padding_vox": "pipeline.truncate_t1_padding_vox",
     "registration_threads": "pipeline.registration_threads",
+    "registration_mode": "pipeline.registration_mode",
+    "partial_epi_syn": "pipeline.partial_epi_syn",
     "enable_biopac_physio": "physio.enable",
     "biopac_host": "physio.host",
     "biopac_port": "physio.port",

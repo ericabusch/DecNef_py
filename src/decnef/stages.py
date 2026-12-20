@@ -38,6 +38,9 @@ def log_step(stage: str, volume_idx: int, extra: str = "", start_t: Optional[flo
     log.info("[%s] vol %05d %s%s", stage, volume_idx, extra, dt)
 
 
+COVERAGE_POLICY = "mc_fov_v1"          # partial_epi: per-volume geometric coverage (upstream 71381f0)
+SUPPORT_THRESHOLD = 1.0 - 1e-5          # a kept voxel must not interpolate any sample outside the field of view
+
 STAGE_TIMING_KEYS = ["unwarp", "mc", "censor", "reg", "status", "trans", "smooth", "score"]
 
 
@@ -193,6 +196,10 @@ class RunState:
     biopac_timelag_sum: float = 0.0
     biopac_timelag_count: int = 0
     timing: Optional[dict] = None               # per-stage durations of the volume being committed (stage_timing)
+    coverage: bool = False                      # pipeline.registration_mode == partial_epi
+    ref_mask: Optional[np.ndarray] = None       # reference EPI brain mask (coverage fractions)
+    mc_support: Optional[np.ndarray] = None     # this volume's covered voxels on the reference EPI grid
+    final_support: Optional[np.ndarray] = None  # ... carried to the final (analysis) grid
 
 
 # ----------------------------------------------------------------------------- stages
@@ -234,6 +241,12 @@ def motion_stage(state: RunState, img: nib.Nifti1Image, volume_idx: int) -> tupl
     tmp_img.set_filename(str(mc_nii))
     state.volreg.do_proc(tmp_img, vol_idx=volume_idx - 1)        # in place on tmp_img.dataobj
     mc_data = np.asanyarray(tmp_img.dataobj).astype(np.float32)
+    if state.coverage:
+        # The same estimated motion applied to the acquisition's field of view (no new fit, no intensities).
+        support = state.volreg.resample_support(np.ones(data.shape, dtype=np.float32), volume_idx - 1)
+        if support.shape != mc_data.shape or not np.isfinite(support).all():
+            raise StageError(f"invalid motion-corrected coverage for volume {volume_idx}")
+        state.mc_support = support >= SUPPORT_THRESHOLD
     mc_img = nib.Nifti1Image(mc_data, state.ref_affine)          # fixed corrected reference grid
     nib.save(mc_img, str(mc_nii))
 
@@ -343,6 +356,60 @@ def _warp(state: RunState, src: Path, dst: Path, transforms: list) -> None:
     run(cmd)
 
 
+def _zero_outside(path: Path, support: np.ndarray) -> None:
+    """Remove values the volume did not cover (partial interpolation of the field-of-view edge)."""
+    if support.all():
+        return
+    img = nib.load(str(path))
+    data = np.asarray(img.dataobj, dtype=np.float32).copy()
+    if data.shape != support.shape:
+        raise StageError(f"coverage {support.shape} and BOLD {data.shape} grids differ: {path}")
+    data[~support] = 0
+    nib.save(nib.Nifti1Image(data, img.affine, img.header), str(path))
+
+
+def apply_coverage(state: RunState, volume_idx: int, score_input: Path, score_input_orig: Optional[Path],
+                   transforms: list) -> None:
+    """partial_epi: carry this volume's motion-corrected coverage through the same transform as the BOLD
+    (linear), keep voxels with full support, zero the rest in the score input(s), log coverage_rt.csv."""
+    lay = state.layout
+    support = state.mc_support
+    if support is None:
+        raise StageError(f"no coverage for volume {volume_idx} (motion stage did not run)")
+    lay.coverage_dir.mkdir(parents=True, exist_ok=True)
+    epi_path = lay.coverage_dir / f"vol_{volume_idx:05d}_epi.nii"
+    nib.save(nib.Nifti1Image(support.astype(np.float32), state.ref_affine), str(epi_path))
+    if transforms:
+        space = state.settings.pipeline.analysis_space
+        final_path = lay.coverage_dir / f"vol_{volume_idx:05d}_{space}.nii"
+        _warp(state, epi_path, final_path, transforms)
+        mapped_img = nib.load(str(final_path))
+        mapped = np.asarray(mapped_img.dataobj, dtype=np.float32)
+        if not np.isfinite(mapped).all():
+            raise StageError(f"invalid coverage on the final grid for volume {volume_idx}")
+        final = mapped >= SUPPORT_THRESHOLD
+        nib.save(nib.Nifti1Image(final.astype(np.uint8), mapped_img.affine), str(final_path))
+    else:
+        final = support
+    nib.save(nib.Nifti1Image(support.astype(np.uint8), state.ref_affine), str(epi_path))
+    state.final_support = final
+    _zero_outside(score_input, final)
+    if score_input_orig is not None:
+        _zero_outside(score_input_orig, final)
+    ref_mask = state.ref_mask
+    epi_frac = float(support[ref_mask].mean()) if ref_mask is not None and ref_mask.any() else float(support.mean())
+    final_mask = state.smoother.mask if state.smoother is not None else None
+    final_frac = float(final[final_mask].mean()) if final_mask is not None and final_mask.shape == final.shape \
+        else float(final.mean())
+    dec_vox = dec_w = None
+    if state.scorer is not None and tuple(state.scorer.dims) == final.shape:
+        covered = final[state.scorer.mask]
+        dec_vox = float(covered.mean()) if covered.size else None
+        w2 = np.asarray(state.scorer.w, dtype=np.float64) ** 2
+        dec_w = float(w2[covered].sum() / w2.sum()) if w2.sum() > 0 else None
+    outputs.append_coverage(lay.coverage_csv, volume_idx, epi_frac, final_frac, dec_vox, dec_w)
+
+
 def transform_stage(state: RunState, reg_nii: Path, mc_nii: Path, volume_idx: int) -> tuple[Path, Optional[Path]]:
     """EPI passthrough, or warp to T1 / MNI onto the decoder grid (one code path for both).
     Returns (score input, original-score input or None)."""
@@ -350,6 +417,8 @@ def transform_stage(state: RunState, reg_nii: Path, mc_nii: Path, volume_idx: in
     t0 = time.time()
     want_orig = state.settings.decoder.enable_original_score
     if s.analysis_space == "epi":
+        if state.coverage:
+            apply_coverage(state, volume_idx, reg_nii, mc_nii if want_orig else None, [])
         log_step("TRANS", volume_idx, "skipped (EPI space)", start_t=t0)
         mark(state, "trans", t0)
         return reg_nii, (mc_nii if want_orig else None)
@@ -366,6 +435,8 @@ def transform_stage(state: RunState, reg_nii: Path, mc_nii: Path, volume_idx: in
     if want_orig:
         orig_dst = lay.space_nii(space, volume_idx, original=True)
         _warp(state, mc_nii, orig_dst, transforms)
+    if state.coverage:
+        apply_coverage(state, volume_idx, dst, orig_dst, transforms)
     log_step("TRANS", volume_idx, f"warp->{space.upper()}", start_t=t0)
     mark(state, "trans", t0)
     return dst, orig_dst
@@ -379,8 +450,10 @@ def smooth_stage(state: RunState, score_input: Path, score_input_orig: Optional[
         return score_input, score_input_orig
     kind = state.smoother.output_kind
     lay = state.layout
-    out = smooth_file(state.smoother, score_input, lay.final_nii(kind, volume_idx))
-    out_orig = smooth_file(state.smoother, score_input_orig, lay.final_nii(kind, volume_idx, original=True)) if score_input_orig else None
+    support = state.final_support if state.coverage else None
+    out = smooth_file(state.smoother, score_input, lay.final_nii(kind, volume_idx), support_mask=support)
+    out_orig = smooth_file(state.smoother, score_input_orig, lay.final_nii(kind, volume_idx, original=True),
+                           support_mask=support) if score_input_orig else None
     mark(state, "smooth", t0)
     return out, out_orig
 

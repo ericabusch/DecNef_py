@@ -304,6 +304,7 @@ def _find_fieldmap(fmap_dir: Path, prefix: str) -> Path:
 
 PREP_FIELDMAP_METHODS = {"pyhysco", "ants"}
 PREP_PHASE_ENCODINGS = {"AP", "PA"}
+PREP_REGISTRATION_MODES = {"full_brain", "partial_epi"}
 
 
 def load_prep_settings(settings_file: Path | None) -> dict:
@@ -314,9 +315,11 @@ def load_prep_settings(settings_file: Path | None) -> dict:
     `epi_phase_encoding`) and the decnef YAML/JSON (`pipeline.fieldmap.method`,
     `pipeline.fieldmap.epi_phase_encoding`). Without a file: the historical defaults, pyhysco / PA.
     `registration_threads` (legacy) / `pipeline.registration_threads` (decnef): ITK threads for the
-    epi->T1 ANTs fit, default 1 (repeatable).
+    epi->T1 ANTs fit, default 1 (repeatable). `registration_mode` (full_brain | partial_epi) and
+    `partial_epi_syn`, same names in both formats (decnef: under `pipeline`).
     """
-    out = {"fieldmap_method": "pyhysco", "epi_phase_encoding": "PA", "registration_threads": 1}
+    out = {"fieldmap_method": "pyhysco", "epi_phase_encoding": "PA", "registration_threads": 1,
+           "registration_mode": "full_brain", "partial_epi_syn": False}
     if settings_file is None:
         return out
     path = Path(settings_file).expanduser()
@@ -334,15 +337,25 @@ def load_prep_settings(settings_file: Path | None) -> dict:
         fmap = pipeline.get("fieldmap") or {}
         method, pe = fmap.get("method"), fmap.get("epi_phase_encoding")
         threads = pipeline.get("registration_threads")
+        mode, syn = pipeline.get("registration_mode"), pipeline.get("partial_epi_syn")
     else:                                               # legacy RegressorSettings JSON
         method, pe = data.get("fieldmap_method"), data.get("epi_phase_encoding")
         threads = data.get("registration_threads")
+        mode, syn = data.get("registration_mode"), data.get("partial_epi_syn")
     if method is not None:
         out["fieldmap_method"] = str(method).lower()
     if pe is not None:
         out["epi_phase_encoding"] = str(pe).upper()
     if threads is not None:
         out["registration_threads"] = threads
+    if mode is not None:
+        out["registration_mode"] = str(mode).lower()
+    if syn is not None:
+        if not isinstance(syn, bool):
+            raise ValueError(f"{path}: partial_epi_syn must be true or false, got {syn!r}")
+        out["partial_epi_syn"] = syn
+    if out["registration_mode"] not in PREP_REGISTRATION_MODES:
+        raise ValueError(f"{path}: registration_mode {out['registration_mode']!r} not in {sorted(PREP_REGISTRATION_MODES)}")
     if out["fieldmap_method"] not in PREP_FIELDMAP_METHODS:
         raise ValueError(f"{path}: fieldmap method {out['fieldmap_method']!r} not in {sorted(PREP_FIELDMAP_METHODS)}")
     if out["epi_phase_encoding"] not in PREP_PHASE_ENCODINGS:
@@ -407,6 +420,19 @@ def main():
         default=None,
         help="ITK threads for the epi->T1 antsRegistration (overrides the settings file; default 1). "
              "1 gives the same transform on every run and machine; more threads are faster but not repeatable.",
+    )
+    parser.add_argument(
+        "--registration-mode",
+        choices=sorted(PREP_REGISTRATION_MODES),
+        default=None,
+        help="full_brain (default) or partial_epi for an EPI slab that does not cover the whole brain "
+             "(overrides the settings file; docs/partial_epi.md).",
+    )
+    parser.add_argument(
+        "--partial-epi-syn",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="partial_epi only: add a SyN refinement after the linear T1->slab fit (overrides the settings file).",
     )
     parser.add_argument(
         "--no-save-config",
@@ -515,8 +541,13 @@ def main():
     cfg.epi_phase_encoding = prep["epi_phase_encoding"]
     cfg.registration_threads = args.registration_threads if args.registration_threads is not None \
         else prep["registration_threads"]
-    log.info("Preparation fieldmap method=%s, EPI phase encoding=%s, registration threads=%d (%s)",
-             cfg.fieldmap_method, cfg.epi_phase_encoding, cfg.registration_threads, args.settings_file or "defaults")
+    cfg.registration_mode = args.registration_mode or prep["registration_mode"]
+    cfg.partial_epi_syn = args.partial_epi_syn if args.partial_epi_syn is not None else prep["partial_epi_syn"]
+    if cfg.partial_epi_syn and cfg.registration_mode != "partial_epi":
+        raise ValueError("--partial-epi-syn / partial_epi_syn requires registration_mode=partial_epi")
+    log.info("Preparation fieldmap method=%s, EPI phase encoding=%s, registration %s (SyN refinement: %s), "
+             "threads=%d (%s)", cfg.fieldmap_method, cfg.epi_phase_encoding, cfg.registration_mode,
+             cfg.partial_epi_syn, cfg.registration_threads, args.settings_file or "defaults")
 
     # Optionally save config.json so you can re-use it later
     config_path = day_root / "config.json"

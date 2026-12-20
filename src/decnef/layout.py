@@ -203,6 +203,15 @@ class RunLayout:
         return self.run_dir / "biopac_regressors_rx.csv"
 
     @property
+    def coverage_dir(self) -> Path:
+        """Per-volume coverage masks (partial_epi only): vol_NNNNN_epi.nii, vol_NNNNN_<space>.nii."""
+        return self.run_dir / "coverage"
+
+    @property
+    def coverage_csv(self) -> Path:
+        return self.run_dir / "coverage_rt.csv"
+
+    @property
     def stage_timing_csv(self) -> Path:
         return self.run_dir / "stage_timing_rt.csv"
 

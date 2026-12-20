@@ -14,6 +14,7 @@ import shutil
 import os
 import sys
 import json
+import shlex
 from fmri_rt_preproc.native_fieldmap import (
     PIPELINE_ORDER, native_paths, calibration_spec, load_calibration,
     save_native_mean, require_same_grid, validate_bold, source_identity,
@@ -33,6 +34,9 @@ def gunzip_python(gz_path):
         shutil.copyfileobj(f_in, f_out)
 
     return out_path
+
+
+REGISTRATION_MODES = {"full_brain", "partial_epi"}
 
 
 def validate_registration_threads(value) -> int:
@@ -67,6 +71,12 @@ class FMRIRealtimePreprocessor:
         self.fieldmap_method = str(getattr(cfg, "fieldmap_method", "pyhysco")).lower()
         self.epi_phase_encoding = str(getattr(cfg, "epi_phase_encoding", "PA")).upper()
         self.registration_threads = validate_registration_threads(getattr(cfg, "registration_threads", 1))
+        self.registration_mode = str(getattr(cfg, "registration_mode", "full_brain")).lower()
+        self.partial_epi_syn = bool(getattr(cfg, "partial_epi_syn", False))
+        if self.registration_mode not in REGISTRATION_MODES:
+            raise ValueError(f"registration_mode must be one of {sorted(REGISTRATION_MODES)}, got {self.registration_mode!r}.")
+        if self.partial_epi_syn and self.registration_mode != "partial_epi":
+            raise ValueError("partial_epi_syn requires registration_mode='partial_epi'.")
 
         # Day-level references made from the first preprocessed run.
         self.rt_distorted_motion_ref_epi = self.trans_dir / "rt_ref_epi.nii"
@@ -591,9 +601,14 @@ class FMRIRealtimePreprocessor:
         inv_warped = self.trans_dir / "epi2t1_InverseWarped.nii"
         composite = self.trans_dir / "epi2t1_Composite.h5"
 
-        # If transforms already exist → reuse, do nothing
+        # If transforms already exist → reuse, do nothing (but never across registration modes)
         if warped.exists() and inv_warped.exists() and composite.exists():
+            self._check_registration_mode_matches()
             print("✓ epi→T1 transform already exists — skipping antsRegistration")
+            return
+
+        if self.registration_mode == "partial_epi":
+            self._register_partial_epi(epi_mean, epi_mask_mean)
             return
 
         # Otherwise, run registration ONCE using this run’s epi_mean/mask
@@ -638,6 +653,84 @@ class FMRIRealtimePreprocessor:
         # Copy geometry from T1 (helps keep everything aligned)
         run(["fslcpgeom", str(t1_n4), str(warped)])
         run(["fslcpgeom", str(t1_n4), str(inv_warped)])
+
+    # ---------- Partial-coverage (slab) EPI ----------
+    # Ported from upstream 71381f0 (K-Demin/DecNef_py), opt-in only: the full-brain command above is unchanged.
+
+    def _registration_marker(self) -> Path:
+        return self.trans_dir / "registration.json"
+
+    def _check_registration_mode_matches(self):
+        """Existing epi2t1_* transforms are reused only by a request for the same recipe. Transforms without
+        registration.json come from the full-brain fit (it never wrote one)."""
+        marker = self._registration_marker()
+        saved = json.loads(marker.read_text()) if marker.exists() else {"mode": "full_brain", "partial_epi_syn": False}
+        wanted = {"mode": self.registration_mode, "partial_epi_syn": self.partial_epi_syn}
+        if {k: saved.get(k) for k in wanted} != wanted:
+            raise ValueError(
+                f"The epi2t1 transforms in {self.trans_dir} were made with {saved.get('mode')} registration "
+                f"(partial_epi_syn={saved.get('partial_epi_syn')}), but {wanted['mode']} "
+                f"(partial_epi_syn={wanted['partial_epi_syn']}) was requested. Prepare in a fresh day directory so "
+                "the transforms, masks and references are rebuilt together; nothing was overwritten.")
+
+    def _register_partial_epi(self, epi_mean: Path, epi_mask_mean: Path):
+        """T1 brain (moving) -> corrected EPI slab (fixed): Translation -> Rigid (-> optional SyN), mutual
+        information inside the EPI mask, header (identity) initialization, following the ANTs partial-slab
+        example (github.com/ntustison/PartialSlabEpiT1ImageRegistration). No Affine stage: a slab cannot
+        constrain stretching of the whole brain. Centre of mass is not used: a slab's centroid is not the
+        T1's. The fit is published under the usual names with their usual meaning:
+          epi2t1_Composite.h5        EPI -> T1  (= native inverse)   epi2t1_Warped.nii         EPI on the T1 grid
+          epi2t1_InverseComposite.h5 T1 -> EPI  (= native forward)   epi2t1_InverseWarped.nii  T1 on the EPI grid
+        The native ANTs files are kept as t1_to_partial_epi_*; registration.json records the recipe."""
+        t1_brain = self.anat_dir / "T1_brain.nii"
+        if not t1_brain.exists():
+            raise FileNotFoundError(f"Partial-EPI registration needs the skull-stripped T1 {t1_brain} (brain-mask step).")
+        require_same_grid(nib.load(str(epi_mask_mean)), nib.load(str(epi_mean)))
+        if not np.any(nib.load(str(epi_mask_mean)).get_fdata() > 0):
+            raise ValueError(f"EPI registration mask {epi_mask_mean} is empty; check the skull stripping of the slab.")
+        fixed, moving = epi_mean, t1_brain
+        prefix = self.trans_dir / "t1_to_partial_epi_"
+        native = [Path(str(prefix) + suffix) for suffix in ("Composite.h5", "InverseComposite.h5", "Warped.nii", "InverseWarped.nii")]
+        outputs = [self.trans_dir / f"epi2t1_{suffix}" for suffix in ("Composite.h5", "InverseComposite.h5", "Warped.nii", "InverseWarped.nii")]
+        masks = f"[{epi_mask_mean},NULL]"
+        args = [
+            "antsRegistration", "--dimensionality", "3", "--float", "1", "--verbose", "1",
+            "--output", f"[{prefix},{native[2]},{native[3]}]", "--interpolation", "Linear",
+            "--winsorize-image-intensities", "[0.005,0.995]", "--use-histogram-matching", "0",
+            "--write-composite-transform", "1", "--initial-moving-transform", "Identity",
+        ]
+        stages = [
+            ("Translation[0.1]", "[50,1e-6,10]", "1", "0vox", ",Random,0.25"),
+            ("Rigid[0.1]", "[500x250x50,1e-6,10]", "2x2x1", "2x1x0vox", ",Random,0.25"),
+        ]
+        if self.partial_epi_syn:
+            stages.append(("SyN[0.1,3,0]", "[50x10,1e-6,10]", "2x1", "1x0vox", ""))
+        for transform, convergence, shrink, sigma, sampling in stages:
+            args += ["--transform", transform, "--metric", f"MI[{fixed},{moving},1,32{sampling}]",
+                     "--convergence", convergence, "--shrink-factors", shrink,
+                     "--smoothing-sigmas", sigma, "--masks", masks]
+        args += ["--random-seed", "1"]           # Random metric sampling: a fixed seed, so repeated fits can agree
+        ensure_dir(self.trans_dir)
+        print(f"→ Running partial-EPI T1→slab registration (SyN={self.partial_epi_syn}, "
+              f"{self.registration_threads} ITK thread(s))")
+        run(["bash", "-c", "export ANTS_USE_GPU=1\n"
+             f"export ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS={self.registration_threads}\n"
+             "export OMP_NUM_THREADS=$(nproc)\n" + shlex.join(args)])
+        if not all(p.is_file() and p.stat().st_size for p in native):
+            raise RuntimeError("ANTs partial-EPI registration did not produce both transforms and both diagnostic images.")
+        require_same_grid(nib.load(str(native[2])), nib.load(str(fixed)))
+        require_same_grid(nib.load(str(native[3])), nib.load(str(moving)))
+        for source, target in zip((native[1], native[0], native[3], native[2]), outputs):
+            shutil.copy2(source, target)
+        marker = self._registration_marker()
+        payload = {"version": 1, "mode": "partial_epi", "partial_epi_syn": self.partial_epi_syn,
+                   "initialization": "identity", "registration_threads": self.registration_threads,
+                   "fixed": str(fixed.resolve()), "moving": str(moving.resolve()),
+                   "epi_to_t1": str(outputs[0].resolve()), "epi_to_t1_native": str(native[1].resolve()),
+                   "t1_to_epi": str(outputs[1].resolve()), "t1_to_epi_native": str(native[0].resolve())}
+        temporary = marker.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(payload, indent=2) + "\n")
+        temporary.replace(marker)
 
     def _make_rtp_nuisance_masks(self):
         """

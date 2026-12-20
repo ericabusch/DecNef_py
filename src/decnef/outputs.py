@@ -73,6 +73,18 @@ def append_biopac_timelag(path: Path, volume_idx: int, trigger_timestamp: float,
             [volume_idx, f"{trigger_timestamp:.6f}", f"{volume_timestamp:.6f}", f"{timelag_s:.6f}", f"{avg_timelag_s:.6f}"])
 
 
+COVERAGE_COLUMNS = ["volume_idx", "epi_covered_fraction", "final_covered_fraction", "decoder_voxels_covered_fraction",
+                    "decoder_weight_covered_fraction"]
+
+
+def append_coverage(path: Path, volume_idx: int, epi_fraction: float, final_fraction: float,
+                    decoder_voxels: Optional[float], decoder_weight: Optional[float]) -> None:
+    """partial_epi: how much of the reference EPI mask, of the final mask and of the decoder this volume covers.
+    decoder_weight_covered_fraction = sum of squared weights at covered decoder voxels / sum over all."""
+    _append(path, COVERAGE_COLUMNS, [volume_idx, f"{epi_fraction:.6f}", f"{final_fraction:.6f}",
+                                     _fmt(decoder_voxels), _fmt(decoder_weight)])
+
+
 STAGE_TIMING_COLUMNS = ["volume_idx", "event_timestamp", "submit_timestamp", "compute_start_timestamp", "volume_timestamp",
                         "compute_end_timestamp", "commit_start_timestamp", "commit_end_timestamp",
                         "event_to_submit_s", "submit_to_compute_s", "dicom_s", "compute_to_commit_s",

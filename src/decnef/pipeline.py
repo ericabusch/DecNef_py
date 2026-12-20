@@ -35,7 +35,7 @@ from .physio import FileBuffer, Receiver, ReceiverConfig
 from .resampler import init_gpu_resampler
 from .rtpspy.rtp_volreg import RtpVolreg
 from .smoothing import prepare_smoother
-from .stages import (MotionRegressor, RunState, VoxelNormalizer, censor_stage, motion_stage, regression_stage,
+from .stages import (COVERAGE_POLICY, MotionRegressor, RunState, VoxelNormalizer, censor_stage, motion_stage, regression_stage,
                      score_stage, smooth_stage, status_stage, transform_stage, unwarp_stage)
 from .tools import require, run
 from .viewer import ViewerConfig, ViewerHandle
@@ -97,6 +97,13 @@ def validate_run_provenance(settings: Settings, layout: RunLayout, decoder_templ
         payload["final_masking"] = {"fwhm_mm": p.smoothing_fwhm_mm, "space": p.analysis_space,
                                     **mask_provenance(layout, p.mask.analysis_mask, p.analysis_space, reference,
                                                       p.mask.file, p.mask.space)}
+    if p.registration_mode == "partial_epi":     # full-brain provenance stays exactly as before
+        payload["coverage_policy"] = COVERAGE_POLICY
+        registration = layout.trans_dir / "registration.json"
+        saved_mode = json.loads(registration.read_text()).get("mode") if registration.exists() else "full_brain"
+        if p.analysis_space != "epi" and saved_mode != "partial_epi":
+            log.warning("[COVERAGE] registration_mode=partial_epi but the epi2t1 transforms in %s were made with %s "
+                        "registration; prepare with --registration-mode partial_epi for a slab", layout.trans_dir, saved_mode)
     if marker.exists():
         if json.loads(marker.read_text()) != payload:
             raise PipelineError("run preprocessing/calibration/reference changed; use a fresh run output directory")
@@ -204,7 +211,10 @@ def build_state(settings: Settings, layout: RunLayout, decoder_template: Optiona
                      volreg=volreg, applier=applier, fieldmap_path=field, motion_regressor=motion_regressor,
                      voxel_normalizer=voxel_normalizer, gpu_resampler=gpu_resampler, smoother=smoother, scorer=scorer,
                      score_tracker=StageSchedule.from_config(settings.stages, p.skip_first_trs), reference_score_stats=reference_score_stats,
-                     physio=physio, dvars_mask=dvars_mask)
+                     physio=physio, dvars_mask=dvars_mask, coverage=p.registration_mode == "partial_epi",
+                     ref_mask=ref_mask)
+    if state.coverage:
+        log.info("[COVERAGE] partial_epi: per-volume field-of-view coverage masks the final output (%s)", COVERAGE_POLICY)
     if motion_regressor is not None:
         motion_regressor._regress.mask_src_proc = state.proc_src
     return state
