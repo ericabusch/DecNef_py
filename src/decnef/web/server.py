@@ -5,7 +5,9 @@ generated from the config schema, validated by the pipeline's own code) and Log.
 rt-cloud web interface (github.com/brainiak/rt-cloud); no code from it.
 
 Design rule: the dashboard can never hurt a scan.
-* Standard library only (http.server); runs in its own process at low priority (nice 10).
+* Standard library only (http.server); runs in its own process. The process itself keeps the priority it
+  was started with, so the jobs it launches run at that priority too (they inherit it); on Linux the
+  threads that answer requests lower only their own priority (per-thread nice 10). See `_lower_thread_priority`.
 * It only *reads* run folders, incrementally (byte offsets: only new CSV lines are parsed and sent), and
   never consumes the pipeline's score queue. Slices are small PNGs made with numpy, on request.
 * Jobs (runs, replays, launchers) are started as their own process groups: they keep running if the
@@ -45,6 +47,21 @@ SLICE_DIRS = {"raw": ("raw",), "mc": ("mc",), "reg": ("reg",), "final": ("smooth
 CONFIG_SUFFIXES = {".yaml", ".yml", ".json"}
 MAX_CHUNK = 2_000_000          # bytes of new CSV text returned per file per request
 STOP_GRACE_S = 15.0
+REQUEST_THREAD_NICE = 10       # Linux only: added to the niceness of each request thread (never to the process)
+
+
+def _lower_thread_priority(increment: int) -> bool:
+    """Lower the priority of the *calling thread* only (Linux: niceness is per thread, setpriority on the
+    thread id). Elsewhere niceness is per process and lowering it would be inherited by every job the
+    dashboard starts, so nothing is done. Returns True when the priority was changed."""
+    if not increment or not sys.platform.startswith("linux"):
+        return False
+    try:
+        tid = threading.get_native_id()
+        os.setpriority(os.PRIO_PROCESS, tid, os.getpriority(os.PRIO_PROCESS, tid) + int(increment))
+        return True
+    except (OSError, AttributeError):
+        return False
 
 
 # ----------------------------------------------------------------------------- config schema (for the form)
@@ -311,6 +328,13 @@ class Dashboard:
             self.launchers.update({k: {"label": v.get("label", k), "fields": v.get("fields", [])}
                                    for k, v in self.custom_launchers.items()})
         self.token = token or secrets.token_urlsafe(16)
+        # Jobs are spawned from this one thread, created here (normal priority) and never reniced: a child
+        # inherits the niceness of the thread that forks it (per-thread on Linux), so jobs always start at
+        # the priority `decnef web` was launched with, whatever the request threads do to themselves.
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._spawner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="decnef-web-spawn")
+        self._spawner.submit(lambda: None).result()     # create the thread now, from the calling thread
         self.jobs: dict[str, Job] = {}
         self.lock = threading.Lock()
         self._runs_cache: tuple[float, list] = (0.0, [])
@@ -416,7 +440,7 @@ class Dashboard:
             else:
                 raise KeyError(f"unknown launcher {launcher!r}")
             job = Job(job_id, self.launchers[launcher]["label"], cmd, cwd, out_dir / "job.log", config, watch)
-            job.start()
+            self._spawner.submit(job.start).result()
             self.jobs[job_id] = job
             self._runs_cache = (0.0, [])
             log.info("[WEB] started job %s: %s", job_id, " ".join(cmd))
@@ -447,9 +471,20 @@ class Dashboard:
 
 
 # ----------------------------------------------------------------------------- HTTP
+_thread_state = threading.local()
+
+
 class Handler(BaseHTTPRequestHandler):
     app: Dashboard = None          # set by make_server
     server_version = "decnef-web"
+
+    def setup(self):
+        super().setup()
+        if not getattr(_thread_state, "reniced", False):          # once per request thread
+            _thread_state.reniced = True
+            _lower_thread_priority(self.thread_nice)
+
+    thread_nice = REQUEST_THREAD_NICE
 
     def log_message(self, fmt, *args):          # quiet: one line per request would flood the terminal
         log.debug("[WEB] " + fmt, *args)
@@ -610,22 +645,20 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(HTTPStatus.NOT_FOUND, f"unknown endpoint {path}")
 
 
-def make_server(app: Dashboard, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
-    handler = type("BoundHandler", (Handler,), {"app": app})
+def make_server(app: Dashboard, host: str = "127.0.0.1", port: int = 8765,
+                thread_nice: int = REQUEST_THREAD_NICE) -> ThreadingHTTPServer:
+    handler = type("BoundHandler", (Handler,), {"app": app, "thread_nice": thread_nice})
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     return server
 
 
 def serve(configs_dir: Path, jobs_dir: Path, watch=(), launchers_file=None, host="127.0.0.1", port=8765,
-          open_browser=True, nice: int = 10) -> None:
-    if nice:
-        try:
-            os.nice(nice)                       # the pipeline and the task always come first
-        except OSError:
-            pass
+          open_browser=True, nice: int = REQUEST_THREAD_NICE) -> None:
+    # No os.nice() here: the process's niceness is inherited by every job it starts (that ran the
+    # pipeline at nice 10+). Only request threads are lowered, and only where that is per thread (Linux).
     app = Dashboard(configs_dir, jobs_dir, watch, launchers_file)
-    server = make_server(app, host, port)
+    server = make_server(app, host, port, thread_nice=nice)
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{server.server_address[1]}/?token={app.token}"
     print(f"decnef web: {url}\n  (Ctrl-C stops the dashboard; running jobs keep running)", flush=True)
     if open_browser:

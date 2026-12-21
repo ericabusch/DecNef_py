@@ -1,6 +1,7 @@
 """`decnef web`: the dashboard server (standard library only). Reads run folders incrementally, edits configs
 through the pipeline's validation, marks events, starts/stops jobs as separate process groups."""
 import json
+import os
 import shutil
 import sys
 import threading
@@ -173,3 +174,33 @@ def test_http_config_edit_validate_save(http):
     assert call("/api/config/save", {"name": "../evil.yaml", "values": values})[0] == 400
     marked = json.loads(call("/api/mark", {"run": str(run), "note": "cough"})[1])
     assert marked["note"] == "cough"
+
+
+# ----------------------------------------------------------------------------- C10: job priority
+def test_jobs_start_at_the_priority_decnef_web_was_launched_with(tmp_path, http):
+    """The dashboard must not renice its process: jobs inherit it (the pipeline ran at nice 15). Started
+    through a request thread (which lowers its own priority on Linux), the job still has our niceness."""
+    call, dash, _ = http
+    launchers = tmp_path / "nice.yaml"
+    launchers.write_text(f"nice:\n  label: prints its niceness\n  fields: []\n"
+                         f"  command: [\"{sys.executable}\", \"-c\", \"import os; print('NICE', os.nice(0), flush=True)\"]\n")
+    dash.custom_launchers = dash._load_launchers(launchers)
+    dash.launchers["nice"] = {"label": "nice", "fields": []}
+    status, body, _ = call("/api/jobs/start", {"launcher": "nice", "form": {}})
+    assert status == 200, body
+    job = dash.jobs[json.loads(body)["id"]]
+    for _ in range(100):
+        if not job.alive():
+            break
+        time.sleep(0.05)
+    line = [ln for ln in job.log_path.read_text().splitlines() if ln.startswith("NICE")][0]
+    assert int(line.split()[1]) == os.nice(0)
+
+
+def test_serve_does_not_renice_the_process(monkeypatch, tmp_path):
+    called = []
+    monkeypatch.setattr(W.os, "nice", lambda n: called.append(n))
+    monkeypatch.setattr(W, "make_server", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        W.serve(tmp_path / "configs", tmp_path / "jobs", open_browser=False)
+    assert called == []

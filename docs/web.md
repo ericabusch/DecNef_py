@@ -15,7 +15,11 @@ Open the printed URL (it carries a token; every request needs it). Bookmark
 
 ## It never gets in the way of a scan
 
-- Standard library only; its own process, at low priority (`nice 10`).
+- Standard library only; its own process. Jobs it starts run at the priority
+  you started `decnef web` with (the dashboard process is *not* reniced, since
+  every child would inherit that). On Linux the threads that answer the page
+  lower only their own priority (per-thread nice 10); on macOS the dashboard
+  runs at normal priority (its work is a few small file reads per second).
 - It only **reads** run folders: once a second, just the CSV lines added since
   the last read. It never takes events from the pipeline's score queue.
 - The slice view is a small PNG made from the newest volume when it changes.
