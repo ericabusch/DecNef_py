@@ -65,6 +65,31 @@ the session adds the queue and a stop `Event` to `kwargs` under those names,
 starts the process after the pipeline and stops it before. Messages it puts
 on the queue must carry `kind` and `source`.
 
+## Failures of the other children
+
+- **An extra process or the physio listener exits with a non-zero code** while
+  the session runs: an `error` event with `source` = its name (`meta`:
+  `exit_code`, `error`) and an ERROR log line, once. Not fatal: the pipeline
+  goes on (a crashed physio listener means zero-filled regressors from then on).
+- **The physio listener cannot listen** (port in use, bad host):
+  `start_session` waits until the listener is listening before starting the
+  pipeline; if it exits instead, `start()` raises `SessionError` and nothing
+  runs (`decnef run` behaves the same and exits with 1).
+- **A child has to be forced** (it ignored the stop request for
+  `stop_timeout_s`): it is terminated/killed and so are its own children (the
+  pipeline's volume viewer and live-plot windows), which would otherwise
+  outlive it.
+
+## Physio listener and `physio.file`
+
+With `physio.listener: true` (`physio.mode: file`) the receiver runs in its own
+process and appends to `physio.file` (default: the run folder's
+`biopac_regressors_rx.csv`); the pipeline tails that file. `decnef run` starts the
+listener too. A file left at that path by an earlier run (a fixed `physio.file`
+is shared by every run) is moved to `<name>.<time>.prev` when the run starts,
+so a run never reads another run's regressors; nothing is deleted. (Restarting
+a crashed run with the same id therefore starts the regressor file afresh.)
+
 ## Simulation
 
 A launcher is tested end to end without a scanner by passing one extra

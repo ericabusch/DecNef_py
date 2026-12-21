@@ -48,7 +48,21 @@ def cmd_run(a) -> int:
     _logging(a.verbose)
     settings = load_settings(a.config, a.overrides, **({"paths.incoming_root": str(a.incoming)} if a.incoming else {}))
     layout = RunLayout(settings.paths.base_data, a.sub, a.day, a.run, settings.paths.incoming_root, a.ap_block, a.pa_block)
-    counts = run_pipeline(settings, layout)
+    if not settings.physio.listener:
+        counts = run_pipeline(settings, layout)
+    else:   # as the session API does: the BIOPAC receiver in its own process, writing the CSV the pipeline tails
+        from .session import _physio_main, _stop_process, physio_listener_setup, wait_physio_ready
+
+        settings, receiver_config = physio_listener_setup(settings, layout)
+        ctx = mp.get_context("spawn")
+        ready, stop = ctx.Event(), ctx.Event()
+        listener = ctx.Process(target=_physio_main, args=(receiver_config, ready, stop), name="physio")
+        listener.start()
+        try:
+            wait_physio_ready(listener, ready)
+            counts = run_pipeline(settings, layout)
+        finally:
+            _stop_process(listener, stop, 5.0, name="physio")
     log.info("done: %s", counts)
     return 0 if counts["failed"] == 0 else 1
 
@@ -410,6 +424,13 @@ def main(argv=None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
+    except RuntimeError as exc:
+        from .session import SessionError
+
+        if not isinstance(exc, SessionError):
+            raise
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:          # Ctrl-C / the dashboard's Stop: the session has already shut down in order
         print("interrupted", file=sys.stderr)
         return 130
