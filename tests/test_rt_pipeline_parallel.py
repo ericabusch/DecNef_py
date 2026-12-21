@@ -7,14 +7,18 @@ import types
 
 import numpy as np
 
-watchdog_mod = types.ModuleType("watchdog")
-watchdog_observers = types.ModuleType("watchdog.observers")
-watchdog_events = types.ModuleType("watchdog.events")
-watchdog_observers.Observer = object
-watchdog_events.FileSystemEventHandler = object
-sys.modules.setdefault("watchdog", watchdog_mod)
-sys.modules.setdefault("watchdog.observers", watchdog_observers)
-sys.modules.setdefault("watchdog.events", watchdog_events)
+try:                                   # stub watchdog only where it is missing: a stub left in sys.modules
+    import watchdog.events              # would shadow the real package for every test collected after this one
+    import watchdog.observers           # (the real-observer test in tests/decnef/test_config_layout_outputs.py)
+except ImportError:
+    watchdog_mod = types.ModuleType("watchdog")
+    watchdog_observers = types.ModuleType("watchdog.observers")
+    watchdog_events = types.ModuleType("watchdog.events")
+    watchdog_observers.Observer = object
+    watchdog_events.FileSystemEventHandler = object
+    sys.modules.setdefault("watchdog", watchdog_mod)
+    sys.modules.setdefault("watchdog.observers", watchdog_observers)
+    sys.modules.setdefault("watchdog.events", watchdog_events)
 pyqt5_mod = types.ModuleType("PyQt5")
 pyqt5_widgets = types.ModuleType("PyQt5.QtWidgets")
 pyqt5_core = types.ModuleType("PyQt5.QtCore")

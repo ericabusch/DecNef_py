@@ -73,7 +73,8 @@ Size: 6,112 lines of real-time scripts → 5,054 lines of package (of which
 | TR | config or hard-coded 1.4 in places | config only |
 | Trial-stage labels | derived inside launchers | `settings.stages` → `StageSchedule`; `scores.csv` `event_type` and every event carry the label |
 | Startup | listed the incoming folder, built state (seconds), then armed the watcher — volumes arriving in between were lost | folder re-listed after the watcher is armed (section 5) |
-| Linux file events | `created`/`closed` only | also `moved-to` (files renamed into the folder) |
+| Linux file events | `created`/`closed` only | also `moved` (files renamed into the folder, including from an unwatched folder: inotify observer with full events, `ingest.make_observer`) |
+| Missed file event | the run stalls or the volume is lost | the folder is re-listed whenever no volume has arrived for 1.5 TR; a DICOM nobody queued is taken once its mtime is 1 s old, with a warning (`ingest.rescan_for_missed`) |
 | Fieldmap calibration missing | built at startup (`ensure_fieldmap_only`) | same, via `calibration.build_native_calibration`; also `decnef calibrate` to do it explicitly |
 | Shutdown | varied per launcher; unbounded joins | `Session.stop()`: stop event → join → terminate → kill, extras first, physio last; `q`/Esc in the display |
 | Logging | `logging.basicConfig` at import, `print` | module loggers only; the CLI configures logging |
@@ -107,7 +108,7 @@ Size: 6,112 lines of real-time scripts → 5,054 lines of package (of which
 launcher (main process: PsychoPy display; reads ScoreEvents via session.scores()/poll())
 │
 ├── pipeline process      decnef.session._pipeline_main → decnef.pipeline.run_pipeline
-│   ├── watchdog observer   incoming folder (created / closed / moved-to events)
+│   ├── watchdog observer   incoming folder (created / closed / moved events; re-listed when idle)
 │   ├── thread pool         decnef.engine: dcm2niix per volume, any order
 │   ├── ordered commit      stages in scan order: unwarp → MC → censor → regress → transform → smooth → score
 │   ├── BIOPAC receiver     physio.mode = tcp (thread)
@@ -228,7 +229,7 @@ old tree.
 | bug | effect | how it was found | status |
 |---|---|---|---|
 | **Startup gap**: `rt_pipeline.py` lists the incoming folder, spends 1–2 s building state, then starts the watchdog observer. A DICOM landing in between is never processed. | A run started while the scanner is already writing silently loses volumes (the row numbering stays consistent, so nothing flags it). At the scanner the pipeline is normally started first, which is why it went unnoticed. | Linux replay at the real TR: volume 2 missing from the legacy run (39 rows vs 40). Deterministic test: `test_volume_arriving_during_startup_is_not_lost`. | fixed in the package (folder re-listed after the observer starts); **open upstream** |
-| **Renamed files are invisible on Linux**: the watcher handles `created`/`closed` only; a file moved into the folder (inotify `IN_MOVED_TO`) is ignored. | Does not affect the scanner (it writes files) but any tool that stages and renames (replay, simulator, some DICOM forwarders) stalls at 0 volumes. | The simulator on the lab machine: pipeline alive, no volumes. | fixed in the package; **open upstream** |
+| **Renamed files are invisible on Linux**: the watcher handles `created`/`closed` only; a file moved into the folder (inotify `IN_MOVED_TO`) is ignored. | Does not affect the scanner (it writes files) but any tool that stages and renames (replay, simulator, some DICOM forwarders) stalls at 0 volumes. | The simulator on the lab machine: pipeline alive, no volumes. Found again 2026-12-21: the first fix only added `on_moved`, but watchdog's default observer reports a file renamed in from an unwatched folder (the simulator's `incoming_staging`) as `created`, so `on_moved` never ran and `--simulate scanner`/`replay` (and `tests/decnef/test_simulate.py`) hung after volume 1; the unit test passed because it built the `moved` event by hand. | fixed in the package (`make_observer`: inotify with `generate_full_events=True`; test with a real observer and real files; re-listing safety net); **open upstream** |
 | **Replay pacing changed the numerics**: in the first package version `--tr` also overrode `pipeline.TR`, and RtpRegress's polynomial order is `1 + int(TR·n/150)`. | 42 vs 15 polynomial columns at `--tr 3.0`; over a long run the regression would differ. | Diffing `regressors_rt.csv` after the IDENTICAL check. | fixed (pacing and pipeline TR are separate); the old `replay_run.py` never had this issue |
 
 Also observed, not bugs: raw AP/PA in the lab's `fmap/` folders have no JSON

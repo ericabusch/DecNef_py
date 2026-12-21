@@ -1,14 +1,16 @@
 """Volume ingest: DICOM file names, DICOM -> NIfTI conversion, and the incoming-folder watcher.
 
 DICOM names are `SSS_RRRRRR_VVVVVV.dcm` (series, run, scan); the scan number is
-the volume index. Watchdog `created`/`closed` events (and a startup scan of
-the folder) feed a priority queue ordered by scan number.
+the volume index. Watchdog `created`/`closed`/`moved` events (and a startup scan of
+the folder, plus a re-listing whenever no volume has arrived for a while) feed a
+priority queue ordered by scan number.
 """
 from __future__ import annotations
 
 import logging
 import queue
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -42,6 +44,45 @@ def list_run_dicoms(folder: Path, run_id: int) -> list[Path]:
         if parsed is not None and parsed[1] == run_id:
             out.append(path)
     return out
+
+
+def make_observer():
+    """The watchdog observer for the incoming folder.
+
+    On Linux it is an inotify observer with `generate_full_events=True`: with watchdog's default, a
+    file renamed into the folder from a folder that is not watched (the simulator's and replay's
+    staging folder, some DICOM forwarders) arrives as `created`, which the watcher ignores on Linux
+    while it waits for a `closed` that never comes, so every volume after the startup listing was
+    lost. With full events it arrives as `moved` (empty source path, dest_path = the new file)."""
+    if sys.platform.startswith("linux"):
+        from watchdog.observers.inotify import InotifyObserver
+        return InotifyObserver(generate_full_events=True)
+    from watchdog.observers import Observer
+    return Observer()
+
+
+def rescan_for_missed(watcher: "IncomingWatcher", folder: Path, run_id: int, min_age_s: float = 1.0) -> list[int]:
+    """Safety net for a missed file event: queue this run's DICOMs that are in the folder but were
+    never queued. A file is taken only once it has not been written to for `min_age_s` (its mtime),
+    so a DICOM still being written (Samba transfers can take seconds during a pile-up) is left for
+    its own `closed` event or the next rescan. Returns the scans it queued (normally none)."""
+    now = time.time()
+    found = []
+    for path in list_run_dicoms(folder, run_id):
+        scan = parse_dicom_name(path.name)[2]
+        if watcher.knows(scan):
+            continue
+        try:
+            age = now - path.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if age >= min_age_s:
+            watcher.enqueue(path)
+            found.append(scan)
+    if found:
+        log.warning("[RT] %d volume(s) found by re-listing %s, not by a file event: scans %s", len(found), folder,
+                    ", ".join(map(str, found)))
+    return found
 
 
 def convert_dicom(dicom_path: Path, raw_dir: Path, volume_idx: int, timeout: Optional[float] = DCM2NIIX_TIMEOUT_S) -> Path:
@@ -82,6 +123,7 @@ class IncomingWatcher(FileSystemEventHandler):
         self._online = False
         self._run_started = False
         self._on_first_online_volume = on_first_online_volume
+        self._lock = threading.Lock()           # enqueue runs in the observer thread and in the main loop (listings)
 
     # watchdog callbacks
     def on_created(self, event):
@@ -93,8 +135,9 @@ class IncomingWatcher(FileSystemEventHandler):
             self.enqueue(Path(event.src_path))
 
     def on_moved(self, event):
-        # a file renamed into the folder (simulate/replay use os.replace): inotify reports it as
-        # moved-to, not created, so without this volumes never arrive on Linux
+        # a file renamed into the folder (simulate/replay use os.replace). From a folder that is not
+        # watched this is only reported as `moved` with make_observer()'s full events; watchdog's
+        # default observer reports it as `created`, which is ignored on Linux (see make_observer)
         if not event.is_directory:
             self.enqueue(Path(event.dest_path))
 
@@ -106,23 +149,30 @@ class IncomingWatcher(FileSystemEventHandler):
         if parsed is None or parsed[1] != self.run_id:
             return
         scan = parsed[2]
-        if self._online and not self._run_started:
-            self._run_started = True
-            if self._on_first_online_volume is not None:
-                self._on_first_online_volume()
-        if scan in self._seen_scans or scan in self._pending_scans:
-            return
-        self._event_ts[scan] = time.time()
-        self._pending.put((scan, path))
-        self._pending_scans.add(scan)
+        first_online = False
+        with self._lock:
+            if self._online and not self._run_started:
+                self._run_started = first_online = True
+            if scan not in self._seen_scans and scan not in self._pending_scans:
+                self._event_ts[scan] = time.time()
+                self._pending.put((scan, path))
+                self._pending_scans.add(scan)
+        if first_online and self._on_first_online_volume is not None:
+            self._on_first_online_volume()
+
+    def knows(self, scan: int) -> bool:
+        """True once `scan` has been queued (pending or already handed out)."""
+        with self._lock:
+            return int(scan) in self._seen_scans or int(scan) in self._pending_scans
 
     def next_pending(self, timeout: float = 0.0) -> Optional[tuple[int, Path]]:
         try:
             scan, path = self._pending.get(timeout=timeout) if timeout > 0 else self._pending.get_nowait()
         except queue.Empty:
             return None
-        self._pending_scans.discard(scan)
-        self._seen_scans.add(scan)
+        with self._lock:
+            self._pending_scans.discard(scan)
+            self._seen_scans.add(scan)
         return scan, path
 
     def event_timestamp(self, scan: int) -> Optional[float]:
@@ -131,4 +181,5 @@ class IncomingWatcher(FileSystemEventHandler):
 
     @property
     def pending_scans(self) -> set[int]:
-        return set(self._pending_scans)
+        with self._lock:
+            return set(self._pending_scans)
