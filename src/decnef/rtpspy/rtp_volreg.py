@@ -148,6 +148,9 @@ class RtpVolreg(RTP):
 
     # +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     def do_proc(self, fmri_img, vol_idx=None, pre_proc_time=None, **kwargs):
+        # decnef: callers check last_ok/last_error instead of reading an unaligned volume with zero motion
+        self.last_ok = False
+        self.last_error = None
         try:
             # Increment the number of received volume: vol_num is 0-based
             self._vol_num += 1  # 1- base number of volumes recieved by this
@@ -186,7 +189,10 @@ class RtpVolreg(RTP):
             fmri_img._dataobj = reg_dataV
             fmri_img.set_data_dtype = reg_dataV.dtype
 
+            if not np.all(np.isfinite(mot)) or not np.all(np.isfinite(reg_dataV)):
+                raise ValueError(f"non-finite motion estimate or aligned data at volume {vol_idx+1}")
             self._motion[vol_idx, :] = mot[[0, 1, 2, 5, 3, 4]]
+            self.last_ok = True
 
             # --- Post procress -----------------------------------------------
             # Record process time
@@ -234,7 +240,9 @@ class RtpVolreg(RTP):
                 self.keep_processed_image(fmri_img,
                                           save_temp=self.online_saving)
 
-        except Exception:
+        except Exception as exc:
+            self.last_ok = False
+            self.last_error = f"{type(exc).__name__}: {exc}"
             exc_type, exc_obj, exc_tb = sys.exc_info()
             errmsg = f'{exc_type}, {exc_tb.tb_frame.f_code.co_filename}' + \
                      f':{exc_tb.tb_lineno}'
@@ -479,7 +487,7 @@ class RtpVolreg(RTP):
         # as the next optimizer seed. Feeding the permuted public row directly
         # produces a translation cycle with period three.
         prev_motion = self._motion[vol_idx-1, :]
-        if not np.all(prev_motion == 0):
+        if np.all(np.isfinite(prev_motion)) and not np.all(prev_motion == 0):   # decnef: never warm-start from NaN
             init_motpar = prev_motion[[0, 1, 2, 4, 5, 3]].copy()
         else:
             init_motpar = np.zeros(6, dtype=np.float32)

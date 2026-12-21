@@ -43,9 +43,9 @@ class DecoderConfig:
 
 @dataclass
 class MotionConfig:
-    enable_regression: bool = True      # old enable_motion_regression
-    mot_reg: str = "mot6"
-    max_poly_order: float = math.inf
+    enable_regression: bool = True      # old enable_motion_regression: the nuisance GLM on/off (off = voxel normalisation)
+    mot_reg: str = "mot6"               # motion regressors in that GLM: none | mot6 | mot12 | dmot6
+    max_poly_order: float = math.inf    # inf, or a whole number (kept an int: a float order disabled the GLM)
     brain_radius_mm: float = 50.0       # FD radius (was hardcoded)
     volreg_mode: str = "heptic"         # RtpVolreg regmode (was hardcoded)
 
@@ -69,6 +69,8 @@ class CensorConfig:
     fd: FdCensorConfig = field(default_factory=FdCensorConfig)
     dvars: DvarsCensorConfig = field(default_factory=DvarsCensorConfig)
     plus1: bool = True                  # old censor_plus1: also censor the volume after a spike
+    regress_spikes: bool = False        # flagged volumes get a spike regressor in the GLM (needs enable_regression);
+                                        # false = flags are only recorded (regression_status_rt.csv, the score event)
 
 
 @dataclass
@@ -198,6 +200,7 @@ _CHOICES = {
     "physio.phys_reg": set(PHYS_REG_COUNTS),
     "physio.mode": {"tcp", "file"},
     "qc.stream_kind": {"raw", "mc", "reg", "score_input"},
+    "pipeline.motion.mot_reg": {"none", "mot6", "mot12", "dmot6"},
 }
 
 
@@ -276,12 +279,24 @@ def _validate(s: Settings) -> Settings:
     s.pipeline.fieldmap.epi_phase_encoding = s.pipeline.fieldmap.epi_phase_encoding.upper()
     s.pipeline.fieldmap.backend = s.pipeline.fieldmap.backend.lower()
     s.qc.stream_kind = s.qc.stream_kind.lower()
+    s.pipeline.motion.mot_reg = s.pipeline.motion.mot_reg.lower()
     for dotted in _CHOICES:
         obj = s
         for part in dotted.split("."):
             obj = getattr(obj, part)
         check_choice(dotted, obj)
     p = s.pipeline
+    order = p.motion.max_poly_order
+    if not math.isinf(order):
+        if not (order >= 0 and float(order).is_integer()):
+            raise ConfigError("pipeline.motion.max_poly_order must be inf or a whole number >= 0")
+        p.motion.max_poly_order = int(order)
+    if p.censor.regress_spikes:
+        if not p.motion.enable_regression:
+            raise ConfigError("pipeline.censor.regress_spikes needs pipeline.motion.enable_regression=true "
+                              "(without the GLM, censor flags are only recorded)")
+        if not (p.censor.fd.enable or p.censor.dvars.enable):
+            raise ConfigError("pipeline.censor.regress_spikes needs censor.fd.enable or censor.dvars.enable")
     if not (p.TR > 0):
         raise ConfigError("pipeline.TR must be > 0")
     if not math.isfinite(p.smoothing_fwhm_mm) or p.smoothing_fwhm_mm < 0:

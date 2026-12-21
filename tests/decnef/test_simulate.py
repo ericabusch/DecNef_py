@@ -132,6 +132,11 @@ def test_scanner_level_full_pipeline_recovers_injected_signal(tmp_path):
     mp.set_start_method("spawn", force=True)
     settings = _settings(tmp_path)
     settings.pipeline.TR = 0.4
+    # 24 volumes leave too few rows for mot6+WM+Vent: the GLM absorbs the injected signal (the test passed
+    # before only because the first reg_ready volume was raw intensity, about +250). Regression with
+    # polynomials only keeps the full regression path and leaves enough degrees of freedom.
+    settings.pipeline.motion.mot_reg = "none"
+    settings.pipeline.nuisance.use_wm = settings.pipeline.nuisance.use_vent = False
     sim = SimulationConfig(level="scanner", n_volumes=24, out_dir=tmp_path / "sim", grid=(24, 24, 12), signal_amp=0.05,
                            motion_amp_mm=0.3, noise_sd=3.0)
     cfg = SessionConfig(settings, "00", "1", "7", stop_timeout_s=30.0)

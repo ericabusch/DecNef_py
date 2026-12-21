@@ -30,6 +30,18 @@ from .rtp_common import RTP, MatplotlibWindow
 gpu_available = torch.cuda.is_available() or torch.backends.mps.is_available()
 
 
+def _poly_order(value):
+    """np.inf stays inf; a finite order (2 or 2.0) becomes an int."""
+    if value is None:
+        return np.inf
+    value = float(value)
+    if np.isinf(value):
+        return np.inf
+    if not value.is_integer() or value < 0:
+        raise ValueError(f"max_poly_order must be inf or a non-negative integer, got {value}")
+    return int(value)
+
+
 # %% lstsq_SVDsolver ==========================================================
 def lstsq_SVDsolver(A, B, rcond=None):
     """
@@ -95,7 +107,7 @@ class RtpRegress(RTP):
                  mask_src_proc=None, phys_reg='None', rtp_physio=None,
                  tshift=0.0, desMtx=None, wait_num=0, mask_file=0,
                  max_scan_length=800, onGPU=gpu_available, reg_retro_proc=True, spike_reg_num=200,
-                 **kwargs):
+                 physio_timeout=None, **kwargs):
         """
         Parameters
         ----------
@@ -174,8 +186,8 @@ class RtpRegress(RTP):
         super(RtpRegress, self).__init__(**kwargs)
 
         # --- Set parameters ---
-        # Polynomial regressors
-        self.max_poly_order = max_poly_order
+        # Polynomial regressors (decnef: a finite order must be an int, or np.zeros((nt, pnum+1)) raises)
+        self.max_poly_order = _poly_order(max_poly_order)
         self.TR = TR
         # Motion regressors
         self.mot_reg = mot_reg
@@ -204,6 +216,12 @@ class RtpRegress(RTP):
         self.spike_reg_num = int(spike_reg_num) if spike_reg_num else 0
         self._spike_cols = []
         self._next_spike = 0
+        # decnef: seconds to wait for physio regressors (None = one TR, the RTPSpy default)
+        self.physio_timeout = physio_timeout
+        # decnef: outcome of the last do_proc: 'waiting' (warm-up), 'ok' (residual written), 'error'
+        self.last_status = 'waiting'
+        self.last_error = None
+        self._valid_rows = None   # rows of YMtx/desMtx that hold a received volume (gaps stay out of the fit)
 
         # --- Initialize working data ---
         # Mask matrices
@@ -300,6 +318,8 @@ class RtpRegress(RTP):
         self._vol_num: Number of volumes received in this module.
         """
 
+        self.last_status = 'error'
+        self.last_error = None
         try:
             # Increment the number of received volumes
             self._vol_num += 1  # 1-base number of volumes recieved by this
@@ -308,6 +328,7 @@ class RtpRegress(RTP):
 
             if vol_idx < self.ignore_init:
                 # Skip ignore_init volumes
+                self.last_status = 'waiting'
                 return
 
             if self._proc_start_idx < 0:
@@ -316,6 +337,9 @@ class RtpRegress(RTP):
             dataV = fmri_img.get_fdata()
             if dataV.ndim > 3:
                 dataV = np.squeeze(dataV)
+            if not np.isfinite(dataV).all():
+                # decnef: a NaN/Inf row would poison every later fit
+                raise ValueError(f"non-finite values in volume {vol_idx+1}")
 
             # --- Initialize --------------------------------------------------
             # Set maskV (process region mask)
@@ -335,6 +359,7 @@ class RtpRegress(RTP):
                         errmsg += f" {dataV.shape}"
                         self._logger.error(errmsg)
                         self.err_popup(errmsg)
+                        self.last_error = errmsg
                         return
                     else:
                         self.GS_maskdata = (GSimg.get_fdata() != 0)[self.maskV]
@@ -343,6 +368,7 @@ class RtpRegress(RTP):
                     self._logger.error(errmsg)
                     self._logger.error("GS_reg is reset to False.")
                     self.err_popup(errmsg)
+                    self.last_error = errmsg
                     return
 
             # Read WM mask
@@ -355,6 +381,7 @@ class RtpRegress(RTP):
                         errmsg += f" {dataV.shape}"
                         self._logger.error(errmsg)
                         self.err_popup(errmsg)
+                        self.last_error = errmsg
                         return
                     else:
                         self.WM_maskdata = (WMimg.get_fdata() != 0)[self.maskV]
@@ -362,6 +389,7 @@ class RtpRegress(RTP):
                     errmsg = f"Not found WM_mask file {self.WM_mask}"
                     self._logger.error(errmsg)
                     self.err_popup(errmsg)
+                    self.last_error = errmsg
                     return
 
             # Read ventricle mask
@@ -374,6 +402,7 @@ class RtpRegress(RTP):
                         errmsg += f" {dataV.shape}"
                         self._logger.error(errmsg)
                         self.err_popup(errmsg)
+                        self.last_error = errmsg
                         return
                     else:
                         self.Vent_maskdata = \
@@ -382,6 +411,7 @@ class RtpRegress(RTP):
                     errmsg = f"Not found Vent_mask file {self.Vent_mask}"
                     self._logger.error(errmsg)
                     self.err_popup(errmsg)
+                    self.last_error = errmsg
                     return
 
             # Initialize design matrix
@@ -394,7 +424,7 @@ class RtpRegress(RTP):
 
                 # Add maximum number of polynomial regressors
                 nt = desMtx.shape[0]
-                pnum = min(1 + int(nt*self.TR/150), self.max_poly_order)
+                pnum = int(min(1 + int(nt*self.TR/150), self.max_poly_order))
                 desMtx = np.concatenate(
                         [desMtx, np.zeros((nt, pnum+1), dtype=np.float32)],
                         axis=1)
@@ -404,9 +434,12 @@ class RtpRegress(RTP):
             # Initialize Y matrix
             if self.YMtx is None:
                 vox_num = np.sum(self.maskV)
-                self.YMtx = torch.empty(
-                        self.desMtx0.shape[0]-self._proc_start_idx, vox_num,
+                # decnef: zeros (not torch.empty) and one row per absolute volume index, so a
+                # volume that never arrives leaves a defined row that _valid_rows keeps out of the fit
+                self.YMtx = torch.zeros(
+                        self.desMtx0.shape[0], vox_num,
                         dtype=torch.float32)
+                self._valid_rows = np.zeros(self.desMtx0.shape[0], dtype=bool)
                 try:
                     self.YMtx = self.YMtx.to(self.device)
                 except Exception as e:
@@ -490,21 +523,26 @@ class RtpRegress(RTP):
                     self.desMtx[vol_idx, self.Vent_col] = \
                         float(msk_src_data[self.Vent_maskdata].mean())
 
+            self._valid_rows[vol_idx] = True
+
             # --- If the number of samples is not enough, return --------------
-            if self._vol_num <= self.wait_num:
+            n_valid = int(np.count_nonzero(self._valid_rows[self._proc_start_idx:vol_idx+1]))
+            if n_valid <= self.wait_num:
                 wait_idx = self._proc_start_idx+self.wait_num
                 msg = f"#{vol_idx+1}:Wait until volume #{wait_idx+1}"
                 self._logger.info(msg)
+                self.last_status = 'waiting'
                 return
 
             # --- Update retroicor regressors ---------------------------------
             if self.phys_reg != 'None' and self.rtp_physio is not None:
                 retrots = self.rtp_physio.get_retrots(
                     self.TR, vol_idx+1, self.tshift,
-                    timeout=self.TR)
+                    timeout=self.TR if self.physio_timeout is None else self.physio_timeout)
                 if retrots is None:
                     errmsg = "RETROTS regressors cannot be made."
                     self._logger.error(errmsg)
+                    self.last_error = errmsg + " (no physio data for this volume)"
                     return
 
                 for ii, icol in enumerate(self.retrocols):
@@ -515,11 +553,13 @@ class RtpRegress(RTP):
 
             # --- Run the procress --------------------------------------------
             # Set Y_mean for scaling data
+            fit_np = self._valid_rows[self._proc_start_idx:vol_idx+1]
+            fit_rows = torch.as_tensor(fit_np, device=self.device)
             if self.Y_mean is None:
                 # Scaling
                 YMtx = self.YMtx[self._proc_start_idx:vol_idx+1, :]
                 # YMtx is the reference to the original data, self.YMtx
-                self.Y_mean = YMtx.mean(axis=0)
+                self.Y_mean = YMtx[fit_rows].mean(axis=0)
                 self.Y_mean_mask = self.Y_mean.abs() > 1e-6
 
                 YMtx[:, self.Y_mean_mask] = \
@@ -530,6 +570,9 @@ class RtpRegress(RTP):
                 # The operation is done on the original data,
                 # so no need to return like below
                 # ydata = self.YMtx[vol_idx, :]
+            # decnef (as upstream): the first fit scales the stored history in place, not the local
+            # `ydata`; take the current row from YMtx so the residual is in the fitted units
+            ydata = self.YMtx[vol_idx, :]
 
             # Add polynomials to the design matrix
             polyreg = self.poly_reg(vol_idx-self._proc_start_idx+1, self.TR)
@@ -547,17 +590,35 @@ class RtpRegress(RTP):
             norm_regs = ('roll', 'pitch', 'yaw', 'dS', 'dL', 'dP',
                          'dtroll', 'dtpitch', 'dtyaw', 'dtdS', 'dtdL', 'dtdP',
                          'GS', 'WM', 'Vent')
+            all_rows = bool(fit_np.all())
             for ii, reg_name in enumerate(self.reg_names):
                 if reg_name in norm_regs:
                     reg = Xp[:, ii]
-                    reg = (reg - reg.mean()) / reg.std()
+                    fit_reg = reg if all_rows else reg[fit_rows]
+                    scale = fit_reg.std()
+                    # decnef (as upstream): a constant regressor is redundant, not a NaN column
+                    reg = ((reg - fit_reg.mean()) / scale if scale > 1e-6
+                           else torch.zeros_like(reg))
                     Xp[:, ii] = reg
+
+            # decnef: spike (censor) columns enter the fit only once used; unused all-zero
+            # columns would only cost SVD time
+            if self._spike_cols:
+                used = set(self._spike_cols[:self._next_spike])
+                unused = set(self._spike_cols) - used
+                keep = [ii for ii in range(Xp.shape[1]) if ii not in unused]
+                if len(keep) != Xp.shape[1]:
+                    Xp = Xp[:, keep]
 
             # Extract a part of Y (until the current volume)
             Yp = self.YMtx[self._proc_start_idx:vol_idx+1, :]
 
             # Calculate Beta with the least sqare error, ||Y - XB||^2
-            Beta = lstsq_SVDsolver(Xp, Yp[:, self.Y_mean_mask])
+            if all_rows:
+                Beta = lstsq_SVDsolver(Xp, Yp[:, self.Y_mean_mask])
+            else:
+                # decnef (as upstream): fit only rows that hold a received volume
+                Beta = lstsq_SVDsolver(Xp[fit_rows], Yp[fit_rows][:, self.Y_mean_mask])
             Yh = torch.matmul(Xp, Beta)
 
             if self.reg_retro_proc and self._vol_num == self.wait_num+1:
@@ -618,6 +679,8 @@ class RtpRegress(RTP):
 
             del Beta
             del Yh
+            if not bool(torch.isfinite(Resid).all()):
+                raise ValueError(f"non-finite regression residual at volume {vol_idx+1}")
 
             # Set processed data in fmri_img
             vol_data = np.zeros_like(self.maskV, dtype=np.float32)
@@ -627,6 +690,7 @@ class RtpRegress(RTP):
             fmri_img.uncache()
             fmri_img._dataobj = vol_data
             fmri_img.set_data_dtype = vol_data.dtype
+            self.last_status = 'ok'
 
             # --- Post procress -----------------------------------------------
             # Record process time
@@ -670,7 +734,12 @@ class RtpRegress(RTP):
                 self.keep_processed_image(fmri_img,
                                           save_temp=self.online_saving)
 
-        except Exception:
+        except Exception as exc:
+            # decnef: report the failure to the caller (last_status) and keep the row out of later fits
+            self.last_status = 'error'
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            if self._valid_rows is not None and vol_idx is not None and 0 <= vol_idx < len(self._valid_rows):
+                self._valid_rows[vol_idx] = False
             exc_type, exc_obj, exc_tb = sys.exc_info()
             errmsg = f'{exc_type}, {exc_tb.tb_frame.f_code.co_filename}' + \
                      f':{exc_tb.tb_lineno}'
@@ -689,6 +758,7 @@ class RtpRegress(RTP):
 
         self.desMtx = None
         self.mot0 = None
+        self._valid_rows = None
         self.YMtx = None
         self.Y_mean = None
         self.Y_mean_mask = None
@@ -757,15 +827,20 @@ class RtpRegress(RTP):
                 while len(col_names) < desMtx.shape[1]:
                     col_names.append("Reg{len(col_names)+2}")
 
-            # --- Preallocated spike regressors for scrubbing ---
-            self._spike_cols = []
-            self._next_spike = 0
-            if getattr(self, "spike_reg_num", 0) > 0:
-                nsp = int(self.spike_reg_num)
-                desMtx = np.concatenate([desMtx, np.zeros([max_scan_length, nsp], dtype=np.float32)], axis=1)
-                spike_names = [f"spike_{i:03d}" for i in range(nsp)]
-                col_names.extend(spike_names)
-                self._spike_cols = [col_names.index(nm) for nm in spike_names]
+
+        # --- Preallocated spike regressors for scrubbing ---
+        # decnef: allocated whatever the design-matrix source (they were only allocated when a
+        # design matrix was read from a file, so censoring had no effect). Not counted in
+        # get_reg_num, so the warm-up does not grow by spike_reg_num volumes.
+        spikes_in_use = self._next_spike if self.desMtx is not None else 0
+        self._spike_cols = []
+        if getattr(self, "spike_reg_num", 0) > 0:
+            nsp = int(self.spike_reg_num)
+            desMtx = np.concatenate([desMtx, np.zeros([max_scan_length, nsp], dtype=np.float32)], axis=1)
+            spike_names = [f"spike_{i:03d}" for i in range(nsp)]
+            col_names.extend(spike_names)
+            self._spike_cols = [col_names.index(nm) for nm in spike_names]
+        self._next_spike = spikes_in_use
 
         # Append nuisunce regressors
         if self.mot_reg != 'None':
@@ -1032,7 +1107,7 @@ class RtpRegress(RTP):
             return None
 
         # Set polynomial order
-        pnum = min(1 + int(nt*TR/150), self.max_poly_order)
+        pnum = int(min(1 + int(nt*TR/150), self.max_poly_order))
         polyreg = np.ndarray((nt, pnum+1), dtype=np.float32)
 
         for po in range(pnum+1):
@@ -1047,8 +1122,8 @@ class RtpRegress(RTP):
         self.setup_regressor_template(self.desMtx_read,
                                       max_scan_length=self.max_scan_length,
                                       col_names_read=self.col_names_read)
-        numReg = self.desMtx0.shape[1]
-        numPolyReg = min(1 + int(numReg*self.TR/150), self.max_poly_order) + 1
+        numReg = self.desMtx0.shape[1] - len(self._spike_cols)   # decnef: spikes are not in the warm-up
+        numPolyReg = int(min(1 + int(numReg*self.TR/150), self.max_poly_order)) + 1
 
         return numReg + numPolyReg
 

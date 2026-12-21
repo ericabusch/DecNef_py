@@ -21,6 +21,11 @@ def _equivalent(tmp_path, old_settings, new_extra, old_cfg_extra=None, prepare=N
     from decnef.cli import compare_dirs
     from decnef.layout import RunLayout
 
+    # Intended differences from the old pipeline (2026-12 audit fixes), kept out of the comparison:
+    # - skip_first_trs now also keeps those volumes out of the regression / normalisation, so the
+    #   comparison runs with skip_first_trs=0 (tested on its own in test_audit_fixes.py);
+    # - the first reg_ready volume of the GLM is a residual, not raw intensity (old: about 258).
+    old_settings = {**old_settings, "skip_first_trs": 0}
     ctx = mp.get_context("spawn")
     lay, decoder, vols = synth.make_subject(tmp_path)
     if prepare is not None:
@@ -42,8 +47,38 @@ def _equivalent(tmp_path, old_settings, new_extra, old_cfg_extra=None, prepare=N
         assert (old_dir / name).exists() and (lay_new.run_dir / name).exists(), name
     assert len((lay_new.run_dir / "scores.csv").read_text().splitlines()) == N_VOL + 1
     problems = compare_dirs(old_dir, lay_new.run_dir)
+    if old_settings.get("enable_motion_regression", True):
+        problems = _drop_first_ready_fix(old_dir, lay_new.run_dir, problems)
     assert problems == [], "\n".join(problems)
     return old_dir, lay_new.run_dir, msgs
+
+
+def _drop_first_ready_fix(old_dir, new_dir, problems):
+    """Remove the expected score difference at the first reg_ready volume, after checking that the
+    old value there is the raw-intensity artefact and the new one is on the scale of later scores."""
+    import csv
+
+    def rows(d):
+        with open(d / "scores.csv", newline="") as f:
+            return list(csv.DictReader(f))
+
+    old_rows, new_rows = rows(old_dir), rows(new_dir)
+    first = next(i for i, r in enumerate(old_rows) if r["reg_ready"] == "1")
+    later = [abs(float(r["score_raw"])) for r in new_rows[first + 1:]]
+    scale = max(later) if later else 1.0
+    assert abs(float(old_rows[first]["score_raw"])) > 20 * scale, "old first ready volume no longer raw?"
+    assert abs(float(new_rows[first]["score_raw"])) <= 5 * scale, "new first ready volume is not a residual"
+    vol = old_rows[first]["volume_idx"]
+    expected = set()
+    for name in ("scores.csv", "scores_z.csv"):
+        if (old_dir / name).exists():
+            with open(old_dir / name, newline="") as f:
+                old_r = {r["volume_idx"]: r for r in csv.DictReader(f)}
+            for col in ("score_raw", "score_z"):
+                if vol in old_r and col in old_r[vol]:
+                    expected.add((name, col, old_r[vol][col]))
+    return [p for p in problems
+            if not any(p.startswith(name) and f"({col}): '{value}'" in p for name, col, value in expected)]
 
 
 def test_baseline_epi_space(tmp_path, monkeypatch):
@@ -82,22 +117,24 @@ def test_zscore_reference_run(tmp_path, monkeypatch):
     from decnef.layout import RunLayout
 
     ctx = mp.get_context("spawn")
+    old = {**OLD_SETTINGS, "skip_first_trs": 0}       # see _equivalent
     lay, decoder, vols = synth.make_subject(tmp_path)
-    for run, target, args in (("901", synth.old_pipeline, (REPO, lay.base_data, lay.incoming_root, decoder, OLD_SETTINGS, "901", None)),
-                              ("902", synth.new_pipeline, (synth.new_settings(lay, decoder), RunLayout(lay.base_data, "99", "1", "902", incoming_root=lay.incoming_root)))):
+    for run, target, args in (("901", synth.old_pipeline, (REPO, lay.base_data, lay.incoming_root, decoder, old, "901", None)),
+                              ("902", synth.new_pipeline, (synth.new_settings(lay, decoder, old), RunLayout(lay.base_data, "99", "1", "902", incoming_root=lay.incoming_root)))):
         synth.stage_run(lay, run, vols)
         seen, _, code = synth.run_until(ctx, target, args, N_VOL)
         assert (len(seen), code) == (N_VOL, 0)
     synth.stage_run(lay, "903", vols)
-    seen, _, code = synth.run_until(ctx, synth.old_pipeline, (REPO, lay.base_data, lay.incoming_root, decoder, OLD_SETTINGS, "903", {"reference_score_run": "901"}), N_VOL)
+    seen, _, code = synth.run_until(ctx, synth.old_pipeline, (REPO, lay.base_data, lay.incoming_root, decoder, old, "903", {"reference_score_run": "901"}), N_VOL)
     assert (len(seen), code) == (N_VOL, 0)
     synth.stage_run(lay, "904", vols)
-    settings = synth.new_settings(lay, decoder, **{"decoder.reference_score_run": "902"})
+    settings = synth.new_settings(lay, decoder, old, **{"decoder.reference_score_run": "902"})
     seen, msgs, code = synth.run_until(ctx, synth.new_pipeline, (settings, RunLayout(lay.base_data, "99", "1", "904", incoming_root=lay.incoming_root)), N_VOL)
     assert (len(seen), code) == (N_VOL, 0) and all("score_z" in m for m in msgs)
     old_dir, new_dir = lay.base_data / "sub-99/1/func/903", lay.base_data / "sub-99/1/func/904"
     assert (old_dir / "scores_z.csv").exists() and (new_dir / "scores_z.csv").exists()
     problems = [p for p in compare_dirs(old_dir, new_dir) if "ref_run" not in p]   # the reference run ids differ by construction
+    problems = _drop_first_ready_fix(old_dir, new_dir, problems)
     assert problems == [], "\n".join(problems)
 
 

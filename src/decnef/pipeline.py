@@ -191,7 +191,8 @@ def build_state(settings: Settings, layout: RunLayout, decoder_template: Optiona
             gs_mask=mask_or_none(layout.motion_ref_mask, p.nuisance.use_gs), wm_mask=mask_or_none(layout.wm_mask, p.nuisance.use_wm),
             vent_mask=mask_or_none(layout.vent_mask, p.nuisance.use_vent), mot_reg=p.motion.mot_reg,
             max_poly_order=p.motion.max_poly_order, TR=p.TR, max_scan_length=p.engine.rt_max_scan_length,
-            norm_ref_volumes=p.voxel_norm_ref_volumes, phys_reg=phys_reg, rtp_physio=rtp_physio)
+            norm_ref_volumes=p.voxel_norm_ref_volumes, phys_reg=phys_reg, rtp_physio=rtp_physio,
+            regress_spikes=p.censor.regress_spikes, physio_timeout=ph.timeout if ph.enable else None)
         for name, enabled, path in (("WM", p.nuisance.use_wm, layout.wm_mask), ("Vent", p.nuisance.use_vent, layout.vent_mask)):
             if enabled and not path.exists():
                 log.warning("[REG] %s mask missing at %s; regressor skipped", name, path)
@@ -244,8 +245,8 @@ def process_volume(state: RunState, raw_nii: Path, volume_idx: int, volume_times
     score_input, score_input_orig = smooth_stage(state, score_input, score_input_orig, volume_idx)
     if state.scorer is None:
         return {"volume_idx": volume_idx, "watchdog_timestamp": volume_timestamp, "reg_ready": reg_ready,
-                "score_input": str(score_input), "kind": "tick"}
-    message = score_stage(state, score_input, score_input_orig, volume_idx, reg_ready)
+                "censored": bool(fd_censor or dvars_censor), "score_input": str(score_input), "kind": "tick"}
+    message = score_stage(state, score_input, score_input_orig, volume_idx, reg_ready, fd_censor, dvars_censor)
     message["watchdog_timestamp"] = volume_timestamp
     message["kind"] = "score"
     return message

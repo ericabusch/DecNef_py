@@ -118,7 +118,7 @@ def test_censor_flags_with_plus_one(tmp_path):
     assert stages.censor_stage(st, mc, 2, 0.5, 0.5) == (1, 0)                 # FD hit
     assert stages.censor_stage(st, mc, 3, 0.0, 0.0) == (1, 0)                 # +1 TR
     assert stages.censor_stage(st, mc, 4, 0.0, 0.0) == (0, 0)
-    assert len(st.dvars_hist) == 4 and st.dvars_hist[0] == 0.0               # first volume contributes 0.0
+    assert len(st.dvars_hist) == 3                                           # volume 1 (skip_first_trs) stays out
 
 
 # ----------------------------------------------------------------------------- end to end (EPI space)
@@ -129,16 +129,18 @@ def test_process_volume_epi_space_scores_and_labels(tmp_path):
     messages = [pipeline.process_volume(st, raw_volume(lay, v, 100.0 + v), v, 10.0 + v) for v in (1, 2, 3, 4)]
     assert [m["kind"] for m in messages] == ["score"] * 4
     assert [m["stage"] for m in messages] == ["background", "background", "cue", "fb"]   # skip 1, baseline 1, then cycle
-    assert all(m["reg_ready"] for m in messages)
-    # score = sum over the 2 decoder voxels of the percent-signal value (voxel normaliser, ref mean of vols 1-2)
-    assert messages[1]["score_raw"] == pytest.approx(2 * 102 / 101.5 * 100)
+    # volume 1 is in skip_first_trs: kept out of the normalisation reference and not ready
+    assert [m["reg_ready"] for m in messages] == [False, True, True, True]
+    # score = sum over the 2 decoder voxels of the percent-signal value (voxel normaliser, ref mean of vols 2-3)
+    assert messages[1]["score_raw"] == pytest.approx(2 * 102 / 102 * 100)
+    assert messages[2]["score_raw"] == pytest.approx(2 * 103 / 102.5 * 100)
     rows = list(csv.DictReader(open(lay.scores_csv)))
     assert [r["event_type"] for r in rows] == ["background", "background", "cue", "fb"]
     fd = list(csv.DictReader(open(lay.fd_csv)))
     assert fd[0]["fd"] == "nan" and float(fd[1]["fd"]) == pytest.approx(0.1)   # stub volreg: 0.1 mm per volume
     assert lay.mc_nii(3).exists() and lay.reg_nii(3).exists() and lay.unwarped_nii(3).exists()
     status = list(csv.DictReader(open(lay.regression_status_csv)))
-    assert [r["reg_ready"] for r in status] == ["1"] * 4
+    assert [r["reg_ready"] for r in status] == ["0", "1", "1", "1"]
 
 
 def test_stage_timing_flag_collects_every_stage_duration(tmp_path):

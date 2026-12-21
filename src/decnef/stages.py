@@ -123,12 +123,16 @@ class MotionRegressor:
 
     def __init__(self, volreg, reg_mask: Optional[Path], gs_mask: Optional[Path], wm_mask: Optional[Path],
                  vent_mask: Optional[Path], mot_reg: str, max_poly_order: float, TR: float, max_scan_length: int,
-                 norm_ref_volumes: int, phys_reg: str = "None", rtp_physio=None):
+                 norm_ref_volumes: int, phys_reg: str = "None", rtp_physio=None, regress_spikes: bool = False,
+                 physio_timeout: Optional[float] = None):
         wait_num = max(0, int(norm_ref_volumes) - 1)
+        # mot_reg "none" = regression without motion regressors (RTPSpy spells it 'None')
+        mot_reg = "None" if str(mot_reg).lower() == "none" else mot_reg
         self._regress = RtpRegress(mot_reg=mot_reg, volreg=volreg, mask_file=str(reg_mask) if reg_mask is not None else 0,
                                    TR=TR, wait_num=wait_num, max_poly_order=max_poly_order, save_proc=False,
                                    online_saving=False, reg_retro_proc=False, max_scan_length=max_scan_length,
-                                   spike_reg_num=200, phys_reg=phys_reg, rtp_physio=rtp_physio)
+                                   spike_reg_num=200 if regress_spikes else 0, phys_reg=phys_reg, rtp_physio=rtp_physio,
+                                   physio_timeout=physio_timeout)
         for name, mask in (("GS", gs_mask), ("WM", wm_mask), ("Vent", vent_mask)):
             if mask is not None:
                 self._regress.set_param(f"{name}_reg", True)
@@ -136,16 +140,18 @@ class MotionRegressor:
         self._ready = False
 
     def apply(self, mc_img, volume_idx: int, fd_censor: int = 0, dvars_censor: int = 0) -> tuple[np.ndarray, bool]:
-        """Returns (cleaned volume, reg_ready). RTPSpy works in place on `mc_img`."""
+        """Returns (cleaned volume, reg_ready); reg_ready is False during the warm-up.
+        RTPSpy works in place on `mc_img`. Raises StageError when the regression fails, so a
+        failed volume is never scored as if it were clean (the row stays out of later fits)."""
         if not self._ready:
             self._ready = bool(self._regress.ready_proc())
-        if not self._ready:
-            return np.asanyarray(mc_img.dataobj), False
-        prev_vol = getattr(self._regress, "_vol_num", 0)
+            if not self._ready:
+                raise StageError("regression could not be set up (RtpRegress.ready_proc failed; see the log)")
         self._regress.do_proc(mc_img, vol_idx=volume_idx - 1, fd_censor=fd_censor, dvars_censor=dvars_censor)
-        cur_vol = getattr(self._regress, "_vol_num", prev_vol + 1)
-        regressed = cur_vol > getattr(self._regress, "wait_num", 0)
-        return np.asarray(mc_img.dataobj, dtype=np.float32), regressed
+        status = getattr(self._regress, "last_status", "ok")
+        if status == "error":
+            raise StageError(f"regression failed for volume {volume_idx}: {self._regress.last_error or 'see the log'}")
+        return np.asarray(mc_img.dataobj, dtype=np.float32), status == "ok"
 
     def get_regressors(self, volume_idx: int) -> tuple[Optional[list], Optional[np.ndarray]]:
         des_mtx = getattr(self._regress, "desMtx", None)
@@ -238,9 +244,14 @@ def motion_stage(state: RunState, img: nib.Nifti1Image, volume_idx: int) -> tupl
     t0 = time.time()
     mc_nii = lay.mc_nii(volume_idx)
     data = np.asanyarray(img.dataobj).astype(np.float32)
+    if not np.isfinite(data).all():
+        # an invalid volume: never motion-correct, regress or score it (the engine records the gap)
+        raise StageError(f"volume {volume_idx} has {int((~np.isfinite(data)).sum())} non-finite voxels")
     tmp_img = nib.Nifti1Image(data, img.affine, img.header.copy())
     tmp_img.set_filename(str(mc_nii))
     state.volreg.do_proc(tmp_img, vol_idx=volume_idx - 1)        # in place on tmp_img.dataobj
+    if not getattr(state.volreg, "last_ok", True):
+        raise StageError(f"motion correction failed for volume {volume_idx}: {state.volreg.last_error or 'see the log'}")
     mc_data = np.asanyarray(tmp_img.dataobj).astype(np.float32)
     if state.coverage:
         # The same estimated motion applied to the acquisition's field of view (no new fit, no intensities).
@@ -280,7 +291,11 @@ def censor_stage(state: RunState, mc_data: np.ndarray, volume_idx: int, fd_value
             fd_censor = 1
             if c.plus1:
                 state.censor_next_fd = True
-    if c.dvars.enable and state.dvars_mask is not None:
+    skipped = volume_idx <= state.settings.pipeline.skip_first_trs
+    if c.dvars.enable and state.dvars_mask is not None and skipped:
+        # non-steady-state volumes stay out of the DVARS history (no flag, no dvars_rt.csv row)
+        state.last_dvars_val = state.last_dvars_z = float("nan")
+    elif c.dvars.enable and state.dvars_mask is not None:
         if state.prev_mc_for_dvars is not None:
             dvars_val = compute_dvars(state.prev_mc_for_dvars, mc_data, state.dvars_mask)
             z = robust_z(dvars_val, state.dvars_hist)       # against prior history (excludes current)
@@ -310,6 +325,12 @@ def regression_stage(state: RunState, mc_img: nib.Nifti1Image, volume_idx: int, 
     lay = state.layout
     t0 = time.time()
     reg_nii = lay.reg_nii(volume_idx)
+    if volume_idx <= state.settings.pipeline.skip_first_trs:
+        # non-steady-state volume: kept out of the regression fit and the normalisation reference
+        nib.save(nib.Nifti1Image(np.asarray(mc_img.dataobj, dtype=np.float32), mc_img.affine), str(reg_nii))
+        log_step("REG", volume_idx, "skipped (skip_first_trs)", start_t=t0)
+        mark(state, "reg", t0)
+        return reg_nii, False
     if state.motion_regressor is not None:
         state.proc_src.proc_data = np.asanyarray(mc_img.dataobj)
         cleaned, reg_ready = state.motion_regressor.apply(mc_img, volume_idx, fd_censor=fd_censor, dvars_censor=dvars_censor)
@@ -475,7 +496,7 @@ def pattern_correlation(values: np.ndarray, pattern: np.ndarray, covered: Option
 
 
 def score_stage(state: RunState, score_input: Path, score_input_orig: Optional[Path], volume_idx: int,
-                reg_ready: bool) -> dict:
+                reg_ready: bool, fd_censor: int = 0, dvars_censor: int = 0) -> dict:
     """Decoder score (+ z against the reference run); writes scores.csv / scores_z.csv.
     Returns the score message (without kind/source)."""
     lay = state.layout
@@ -485,12 +506,17 @@ def score_stage(state: RunState, score_input: Path, score_input_orig: Optional[P
     if score_input_orig is not None:
         original_score = state.scorer.score_from_array(np.asanyarray(nib.load(str(score_input_orig)).dataobj))
     raw_score = state.scorer.score_from_array(score_data)
+    if not np.isfinite(raw_score):
+        raise StageError(f"non-finite decoder score for volume {volume_idx}")
     stage = state.score_tracker.label_for_volume(volume_idx) if state.score_tracker is not None else None
     analysis_timestamp = time.time()
     timestamp = outputs.append_score(lay.scores_csv, volume_idx, raw_score, original_score=original_score,
                                      reg_ready=reg_ready, timestamp=analysis_timestamp, event_type=stage)
     message = {"volume_idx": volume_idx, "timestamp": timestamp, "analysis_timestamp": analysis_timestamp,
-               "score_raw": raw_score, "score_original": original_score, "reg_ready": reg_ready, "stage": stage}
+               "score_raw": raw_score, "score_original": original_score, "reg_ready": reg_ready, "stage": stage,
+               # FD/DVARS flags (pipeline.censor) for the task to use or ignore; they change the score
+               # itself only with pipeline.censor.regress_spikes
+               "censored": bool(fd_censor or dvars_censor), "fd_censor": int(fd_censor), "dvars_censor": int(dvars_censor)}
     if state.reference_score_stats is not None:
         stats = state.reference_score_stats
         z_score = (raw_score - stats["mean"]) / stats["std"]
