@@ -38,11 +38,17 @@ def require(*names: str) -> dict[str, str]:
     return found
 
 
-def run(cmd: Sequence[str], env: Optional[dict] = None, cwd: Optional[Path] = None, log_output: bool = False) -> subprocess.CompletedProcess:
-    """Run `cmd` (a list), capture stdout+stderr; raise ToolError on non-zero exit."""
+def run(cmd: Sequence[str], env: Optional[dict] = None, cwd: Optional[Path] = None, log_output: bool = False,
+        timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    """Run `cmd` (a list), capture stdout+stderr; raise ToolError on non-zero exit or after `timeout` s
+    (the process is killed)."""
     cmd = [str(c) for c in cmd]
     log.debug("run: %s", " ".join(cmd))
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, cwd=cwd)
+    try:
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, cwd=cwd,
+                                timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise ToolError(f"command timed out after {timeout}s: {' '.join(cmd)}") from exc
     if log_output and result.stdout:
         log.info(result.stdout)
     if result.returncode != 0:

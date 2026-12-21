@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -19,6 +20,7 @@ from .tools import run
 log = logging.getLogger(__name__)
 DCM2NIIX_RETRIES = 3
 DCM2NIIX_RETRY_SLEEP_S = 0.2
+DCM2NIIX_TIMEOUT_S = 10.0      # one volume takes well under a second; a hung call must not stall the run
 
 
 def parse_dicom_name(name: str) -> Optional[tuple[int, int, int]]:
@@ -42,16 +44,17 @@ def list_run_dicoms(folder: Path, run_id: int) -> list[Path]:
     return out
 
 
-def convert_dicom(dicom_path: Path, raw_dir: Path, volume_idx: int) -> Path:
+def convert_dicom(dicom_path: Path, raw_dir: Path, volume_idx: int, timeout: Optional[float] = DCM2NIIX_TIMEOUT_S) -> Path:
     """DICOM -> `raw_dir/vol_<idx>.nii` with dcm2niix (unchanged flags); returns the NIfTI path.
-    Already-converted volumes are reused. Raises after DCM2NIIX_RETRIES attempts."""
+    Already-converted volumes are reused. Raises after DCM2NIIX_RETRIES attempts, or at once when a
+    call exceeds `timeout` seconds (it is killed; the engine's retries decide what happens next)."""
     raw_dir = Path(raw_dir)
     raw_nii = raw_dir / f"vol_{volume_idx:05d}.nii"
     if raw_nii.exists():
         return raw_nii
     for attempt in range(1, DCM2NIIX_RETRIES + 1):
         run(["dcm2niix", "-z", "n", "-s", "y", "-a", "y", "-b", "y", "-v", "0",
-             "-f", f"vol_{volume_idx:05d}", "-o", str(raw_dir), str(dicom_path)])
+             "-f", f"vol_{volume_idx:05d}", "-o", str(raw_dir), str(dicom_path)], timeout=timeout)
         produced = sorted(raw_dir.glob(f"vol_{volume_idx:05d}*.nii*"))
         if produced:
             return produced[0]
@@ -65,9 +68,13 @@ class IncomingWatcher(FileSystemEventHandler):
     `on_first_online_volume` is called once when the first volume arrives after
     `set_online()` (used to tell the physio receiver the run started)."""
 
-    def __init__(self, run_id: int, on_first_online_volume=None):
+    def __init__(self, run_id: int, on_first_online_volume=None, wait_for_close: Optional[bool] = None):
         super().__init__()
         self.run_id = int(run_id)
+        # Linux (inotify) reports `created` when the scanner opens the file and `closed` when it has
+        # finished writing it: there, wait for `closed` so dcm2niix never reads a half-written DICOM.
+        # macOS (FSEvents) has no close events, so `created` is used as before.
+        self.wait_for_close = sys.platform.startswith("linux") if wait_for_close is None else bool(wait_for_close)
         self._pending: queue.PriorityQueue = queue.PriorityQueue()
         self._pending_scans: set[int] = set()
         self._seen_scans: set[int] = set()
@@ -78,7 +85,7 @@ class IncomingWatcher(FileSystemEventHandler):
 
     # watchdog callbacks
     def on_created(self, event):
-        if not event.is_directory:
+        if not event.is_directory and not self.wait_for_close:
             self.enqueue(Path(event.src_path))
 
     def on_closed(self, event):

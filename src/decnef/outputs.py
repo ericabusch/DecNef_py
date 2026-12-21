@@ -42,6 +42,11 @@ def append_score_z(csv_path: Path, volume_idx: int, timestamp: float, raw_score:
              int(ref_stats.get("used_reg_ready", False)), int(reg_ready) if reg_ready is not None else ""])
 
 
+def append_dropped(csv_path: Path, volume_idx: int, reason: str) -> None:
+    """A scan the ordered commit could not take (it arrived after a later scan was committed)."""
+    _append(csv_path, ["volume_idx", "timestamp", "reason"], [volume_idx, time.time(), reason])
+
+
 def append_motion(motion_path: Path, motion_vec: np.ndarray) -> None:
     """One 6-parameter row per volume, AFNI 1D style (no header)."""
     motion_path.parent.mkdir(parents=True, exist_ok=True)

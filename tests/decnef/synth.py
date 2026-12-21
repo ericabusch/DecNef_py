@@ -115,6 +115,9 @@ def add_mni_grid(root: Path, lay):
     grid = np.transpose(np.stack([gx, gy, gz], axis=-1), (2, 1, 0, 3))[None].astype(np.float32)
     np.savez_compressed(out_dir / "sampling_grid.npz", grid=grid, moving_shape=np.asarray(SHAPE, dtype=np.int32),
                         fixed_shape=np.asarray(MNI_SHAPE, dtype=np.int32), fixed_affine=MNI_AFF.astype(np.float64))
+    from decnef.resampler import grid_provenance   # the new pipeline reuses a cached grid only with a matching record
+    (out_dir / "sampling_grid.provenance.json").write_text(json.dumps(
+        grid_provenance(lay.motion_ref_epi, decoder, [lay.t1_to_mni_warp, lay.epi2t1_composite]), indent=2))
     return decoder
 
 

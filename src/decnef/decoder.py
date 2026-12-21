@@ -57,9 +57,21 @@ class DecoderScorer:
             coords.append((int(parts[0]) - 1, int(parts[1]) - 1, int(parts[2]) - 1))
             weights.append(float(parts[3]))
             template_vals.append(float(parts[4]))
+        if not coords:
+            raise ValueError(f"ROI file {self.roi_txt} lists no voxels")
+        idx = np.asarray(coords, dtype=np.int64)
+        if (idx < 0).any() or (idx >= np.asarray(self.dims)).any():
+            raise ValueError(f"ROI file {self.roi_txt}: voxel index outside the {self.dims} grid")
+        flat = np.ravel_multi_index(tuple(idx.T), self.dims)
+        if np.unique(flat).size != flat.size:
+            raise ValueError(f"ROI file {self.roi_txt}: a voxel is listed more than once")
+        # `volume[mask]` reads voxels in C order; the file may list them in any order (MATLAB `find`
+        # gives Fortran order). Sort the weights and template into C order so each weight meets its voxel.
+        order = np.argsort(flat, kind="stable")
+        weights = [weights[i] for i in order]
+        template_vals = [template_vals[i] for i in order]
         mask = np.zeros(self.dims, dtype=bool)
-        for x, y, z in coords:
-            mask[x, y, z] = True
+        mask[tuple(idx.T)] = True
         bias_line = lines[2 + n_vox].split()
         bias = 0.0
         if len(bias_line) >= 4:

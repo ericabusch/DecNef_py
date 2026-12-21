@@ -194,3 +194,54 @@ def test_physio_wait_uses_the_physio_timeout():
 
 def test_rtpregress_default_physio_timeout_is_one_tr():
     assert RtpRegress(TR=1.5, max_scan_length=10).physio_timeout is None
+
+
+# ----------------------------------------------------------------------------- I5
+def test_roi_weights_follow_their_voxels_whatever_the_file_order(tmp_path):
+    from decnef.decoder import DecoderScorer
+
+    rng = np.random.default_rng(10)
+    dims = (5, 4, 3)
+    vox = [(0, 1, 2), (4, 0, 0), (2, 3, 1), (1, 1, 0), (3, 2, 2)]
+    w = rng.normal(size=len(vox))
+    vol = rng.normal(size=dims).astype(np.float32)
+    truth = float(sum(wi * vol[v] for wi, v in zip(w, vox))) + 0.5
+    for name, order in (("c", sorted(range(5), key=lambda i: vox[i])),
+                        ("fortran", sorted(range(5), key=lambda i: vox[i][::-1])), ("shuffled", [3, 0, 4, 1, 2])):
+        p = tmp_path / f"roi_{name}.txt"
+        lines = ["5 4 3", "5"] + [f"{vox[i][0]+1} {vox[i][1]+1} {vox[i][2]+1} {float(w[i])!r} {i}" for i in order] + ["0 0 0 0.5 0"]
+        p.write_text("\n".join(lines) + "\n")
+        sc = DecoderScorer(None, roi_txt=p)
+        assert sc.score_from_array(vol) == pytest.approx(truth, rel=1e-5), name
+        # the template column moves with its voxel too (pattern correlation uses it)
+        np.testing.assert_array_equal(sc.template, np.asarray(sorted(range(5), key=lambda i: vox[i]), dtype=np.float32))
+
+
+# ----------------------------------------------------------------------------- I21
+def test_gpu_grid_cache_is_rebuilt_when_the_transforms_change(tmp_path, monkeypatch):
+    from decnef import resampler
+
+    moving, fixed, xfm = tmp_path / "moving.nii", tmp_path / "fixed.nii", tmp_path / "epi2t1.h5"
+    nib.save(nib.Nifti1Image(np.zeros(SHAPE, np.float32), np.eye(4)), str(moving))
+    nib.save(nib.Nifti1Image(np.zeros(SHAPE, np.float32), np.eye(4)), str(fixed))
+    xfm.write_bytes(b"first registration")
+    builds = []
+
+    def fake_precompute(moving_ref, fixed_ref, transforms, out_dir, grid_name="sampling_grid.npz"):
+        builds.append(1)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        grid = np.zeros((1, SHAPE[2], SHAPE[1], SHAPE[0], 3), np.float32)
+        np.savez_compressed(out_dir / grid_name, grid=grid, moving_shape=np.asarray(SHAPE), fixed_shape=np.asarray(SHAPE),
+                            fixed_affine=np.eye(4))
+        return out_dir / grid_name
+
+    monkeypatch.setattr(resampler, "precompute_sampling_grid", fake_precompute)
+    settings = type("S", (), {"pipeline": type("P", (), {
+        "resampler": type("R", (), {"use_gpu": True, "device": "cpu"})(), "analysis_space": "t1"})()})()
+    layout = type("L", (), {"epi2t1_composite": xfm, "gpu_grids_dir": tmp_path / "grids", "motion_ref_epi": moving})()
+    resampler.init_gpu_resampler(settings, layout, fixed)
+    resampler.init_gpu_resampler(settings, layout, fixed)
+    assert len(builds) == 1                               # same inputs: cached
+    xfm.write_bytes(b"re-prepared registration")          # same grid shape/affine, new transform
+    resampler.init_gpu_resampler(settings, layout, fixed)
+    assert len(builds) == 2

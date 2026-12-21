@@ -12,6 +12,7 @@ volume.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -387,7 +388,10 @@ def _zero_outside(path: Path, support: np.ndarray) -> None:
     if data.shape != support.shape:
         raise StageError(f"coverage {support.shape} and BOLD {data.shape} grids differ: {path}")
     data[~support] = 0
-    nib.save(nib.Nifti1Image(data, img.affine, img.header), str(path))
+    # write next to the file and rename over it, so a reader (viewer, a crash) never sees a half-written volume
+    tmp = path.with_name(path.name + ".tmp.nii")
+    nib.save(nib.Nifti1Image(data, img.affine, img.header), str(tmp))
+    os.replace(tmp, path)
 
 
 def apply_coverage(state: RunState, volume_idx: int, score_input: Path, score_input_orig: Optional[Path],

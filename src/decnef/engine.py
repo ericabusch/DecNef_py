@@ -5,7 +5,7 @@ stateful stage: unwarp, MC, FD/DVARS, regression, transform, smooth, score)
 runs strictly in scan order, one scan at a time, in whichever worker
 finished last. A scan whose compute never arrives is skipped after
 `commit_wait_timeout_s` once a newer scan is ready; late results for an
-already-committed scan are dropped. This is the original `parallel_ordered`
+already-committed scan are dropped and reported (error log and `on_dropped`). This is the original `parallel_ordered`
 engine; the `legacy` engine was removed.
 """
 from __future__ import annotations
@@ -48,9 +48,12 @@ class OrderedEngine:
     envelope (it decides how to record the failure)."""
 
     def __init__(self, compute: Callable[[Path, int, int], ResultEnvelope], commit: Callable[[ResultEnvelope], None],
-                 max_workers: int = 6, commit_wait_timeout_s: float = 1.0, max_retries: int = 3):
+                 max_workers: int = 6, commit_wait_timeout_s: float = 1.0, max_retries: int = 3,
+                 on_dropped: Optional[Callable[[int, str], None]] = None):
         self._compute = compute
         self._commit = commit
+        self._on_dropped = on_dropped       # (scan, reason): a scan that arrived after a later one was committed
+        self.dropped: list[int] = []
         self.max_workers = max(1, min(int(max_workers), 10))
         self.commit_wait_timeout_s = float(commit_wait_timeout_s)
         self.max_retries = max(1, int(max_retries))
@@ -63,20 +66,34 @@ class OrderedEngine:
         self._next_scan_to_commit: Optional[int] = None
         self.last_committed_scan: int = 0
         self._timed_out: set[int] = set()
+        self._committed_scans: set[int] = set()
         self.committed: int = 0
         self.failed: int = 0
 
     # ---- submission
     def submit(self, path: Path, scan: int, event_timestamp: Optional[float] = None) -> None:
         submit_ts = time.time()
+        report = False
         with self._lock:
-            if scan in self._inflight or scan <= self.last_committed_scan:
+            if scan in self._inflight:
                 return
-            self._inflight.add(scan)
-            self._pending_known.discard(scan)
-            self._scan_first_seen.setdefault(scan, time.time())
-            if self._next_scan_to_commit is None:
-                self._advance_locked()      # honours scans the watcher has seen but not yet submitted
+            if scan <= self.last_committed_scan:
+                # too late for the ordered commit: report once unless it was committed (or timed out) already
+                report = scan not in self._committed_scans and scan not in self.dropped
+                if report:
+                    self.dropped.append(scan)
+                last = self.last_committed_scan
+            else:
+                self._inflight.add(scan)
+                self._pending_known.discard(scan)
+                self._scan_first_seen.setdefault(scan, time.time())
+                if self._next_scan_to_commit is None:
+                    self._advance_locked()      # honours scans the watcher has seen but not yet submitted
+                last = None
+        if last is not None:
+            if report:
+                self._report_dropped(scan, f"arrived after scan {last} was committed")
+            return
         fut = self._executor.submit(self._compute_with_retries, path, scan, event_timestamp, submit_ts)
         fut.add_done_callback(self._on_compute_done)
 
@@ -121,12 +138,30 @@ class OrderedEngine:
             log.error("[ENGINE] compute future failed: %s\n%s", exc, traceback.format_exc())
             return
         with self._lock:
-            if env.scan <= self.last_committed_scan or env.scan in self._timed_out:
-                log.warning("[ENGINE] dropping late envelope scan=%s (last_committed=%s)", env.scan, self.last_committed_scan)
+            late = env.scan <= self.last_committed_scan or env.scan in self._timed_out
+            if late:
                 self._inflight.discard(env.scan)
-                return
-            self._result_buffer[env.scan] = env
+                first = env.scan not in self.dropped and env.scan not in self._committed_scans
+                if first:
+                    self.dropped.append(env.scan)
+            else:
+                self._result_buffer[env.scan] = env
+        if late:
+            if first:
+                self._report_dropped(env.scan, f"converted after scan {self.last_committed_scan} was committed "
+                                               f"(commit timeout {self.commit_wait_timeout_s}s)")
+            self.drain()
+            return
         self.drain()
+
+    def _report_dropped(self, scan: int, reason: str) -> None:
+        """A scan the ordered commit can no longer take: say so loudly (the regression treats it as a gap)."""
+        log.error("[ENGINE] scan %s dropped: %s", scan, reason)
+        if self._on_dropped is not None:
+            try:
+                self._on_dropped(scan, reason)
+            except Exception:
+                log.exception("[ENGINE] on_dropped callback failed")
 
     def _advance_locked(self) -> None:
         candidates = sorted(s for s in self._inflight | self._pending_known | set(self._result_buffer) if s > self.last_committed_scan)
@@ -169,6 +204,7 @@ class OrderedEngine:
             log.error("[ENGINE] commit raised for scan=%s: %s\n%s", env.scan, exc, traceback.format_exc())
         finally:
             with self._lock:
+                self._committed_scans.add(env.scan)
                 if env.scan > self.last_committed_scan:
                     self.last_committed_scan = env.scan
                 self._inflight.discard(env.scan)

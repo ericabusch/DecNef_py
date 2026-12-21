@@ -112,3 +112,18 @@ def test_pending_known_scans_hold_the_commit_order():
     _wait(eng, 3, log)
     assert [s for s, _, _ in log] == [1, 2, 3]
     eng.shutdown()
+
+
+def test_scan_never_seen_before_but_older_than_the_last_commit_is_reported():
+    """Audit C2: arrivals 5, 3 -> 3 cannot be committed in order; it is reported (error log, on_dropped)."""
+    log, dropped = [], []
+    eng = _engine(log, on_dropped=lambda s, r: dropped.append(s))
+    eng.submit(Path("5.dcm"), 5)
+    _wait(eng, 1, log)
+    eng.submit(Path("3.dcm"), 3)
+    eng.submit(Path("3.dcm"), 3)          # reported once
+    assert dropped == [3] and eng.dropped == [3] and [s for s, _, _ in log] == [5]
+    # the engine keeps committing afterwards
+    eng.submit(Path("6.dcm"), 6)
+    _wait(eng, 2, log)
+    assert [s for s, _, _ in log] == [5, 6]

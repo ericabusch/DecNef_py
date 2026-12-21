@@ -109,6 +109,7 @@ class EngineConfig:
     commit_wait_timeout_s: float = 1.0
     max_retries: int = 3
     rt_max_scan_length: int = 2000
+    dcm2niix_timeout_s: float = 10.0    # a dcm2niix call is killed after this (it is retried max_retries times)
     stage_timing: bool = False          # write stage_timing_rt.csv: inotify event -> submit -> dcm2niix -> each ordered stage
 
 
@@ -309,6 +310,8 @@ def _validate(s: Settings) -> Settings:
         raise ConfigError("pipeline.registration_threads must be >= 1")
     if p.skip_first_trs < 0:
         raise ConfigError("pipeline.skip_first_trs must be >= 0")
+    if not (p.engine.dcm2niix_timeout_s > 0):
+        raise ConfigError("pipeline.engine.dcm2niix_timeout_s must be > 0")
     if p.engine.max_workers < 1 or p.engine.rt_max_scan_length < 1 or p.engine.max_retries < 0:
         raise ConfigError("pipeline.engine: max_workers/rt_max_scan_length must be >= 1, max_retries >= 0")
     if p.mask.analysis_mask == "custom" and p.mask.file is None:

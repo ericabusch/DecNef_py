@@ -8,6 +8,9 @@ run-start setup (ex `rt_pipeline.maybe_init_gpu_resampler`).
 """
 from __future__ import annotations
 
+import hashlib
+import json
+
 import logging
 from pathlib import Path
 from typing import Optional, Sequence
@@ -121,6 +124,21 @@ class GpuResampler:
         return out_path
 
 
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def grid_provenance(moving_ref: Path, fixed_ref: Path, transforms: Sequence[Path]) -> dict:
+    """Content hashes of every input of a sampling grid: a re-preparation (new transforms, same grid
+    shape and affine) must not reuse the old grid."""
+    return {"moving_ref": _sha256(Path(moving_ref)), "fixed_ref": _sha256(Path(fixed_ref)),
+            "transforms": [_sha256(Path(t)) for t in transforms]}
+
+
 def init_gpu_resampler(settings, layout, fixed_ref: Path) -> Optional[GpuResampler]:
     """Build (or load the cached) sampling grid for the configured analysis space; None when disabled."""
     rs = settings.pipeline.resampler
@@ -139,7 +157,17 @@ def init_gpu_resampler(settings, layout, fixed_ref: Path) -> Optional[GpuResampl
 
     grid_npz, grid_pt = out_dir / "sampling_grid.npz", out_dir / "sampling_grid.pt"
     grid_path = grid_npz if grid_npz.exists() else grid_pt
-    stale = [grid_npz, grid_pt] + [out_dir / f"coord_{a}_in_fixed.nii" for a in "xyz"]
+    prov_path = out_dir / "sampling_grid.provenance.json"
+    stale = [grid_npz, grid_pt, prov_path] + [out_dir / f"coord_{a}_in_fixed.nii" for a in "xyz"]
+    provenance = grid_provenance(moving_ref, fixed_ref, transforms)
+    if grid_path.exists():
+        saved = json.loads(prov_path.read_text()) if prov_path.exists() else None
+        if saved != provenance:
+            log.warning("[GPU] cached sampling grid was built from other transforms/references (or has no "
+                        "provenance record); recomputing %s", out_dir)
+            for p in stale:
+                p.unlink(missing_ok=True)
+            grid_path = grid_npz
     if grid_path.exists():
         try:
             fixed_img = nib.load(str(fixed_ref))
@@ -157,6 +185,7 @@ def init_gpu_resampler(settings, layout, fixed_ref: Path) -> Optional[GpuResampl
     if not grid_path.exists():
         log.info("[GPU] precomputing sampling grid at %s", out_dir)
         grid_path = precompute_sampling_grid(moving_ref=moving_ref, fixed_ref=fixed_ref, transforms=transforms, out_dir=out_dir)
+        prov_path.write_text(json.dumps(provenance, indent=2))
     resampler = GpuResampler(grid_path=grid_path, device=rs.device, mode="bilinear")
     log.info("[GPU] resampler ready (%s, device=%s)", grid_path, resampler.device)
     return resampler

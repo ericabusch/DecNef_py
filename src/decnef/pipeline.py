@@ -49,6 +49,12 @@ class PipelineError(RuntimeError):
     pass
 
 
+# outputs whose presence means the run folder was already used by a start of the pipeline
+# (raw/ is not one: converted volumes may be staged there on purpose, and are reused)
+RUN_OUTPUT_FILES = ("scores.csv", "scores_z.csv", "fd_rt.csv", "motion_rt.1D", "regression_status_rt.csv", "dvars_rt.csv")
+RUN_OUTPUT_DIRS = ("mc", "unwarped", "reg", "t1", "mni", "smooth", "masked")
+
+
 # ----------------------------------------------------------------------------- prerequisites
 def check_prerequisites(settings: Settings, layout: RunLayout) -> Path:
     """Fail at start, not at volume 1. Returns the decoder template path (None when scoring is off)."""
@@ -108,9 +114,14 @@ def validate_run_provenance(settings: Settings, layout: RunLayout, decoder_templ
     if marker.exists():
         if json.loads(marker.read_text()) != payload:
             raise PipelineError("run preprocessing/calibration/reference changed; use a fresh run output directory")
-    elif any((layout.run_dir / name).exists() and any((layout.run_dir / name).glob("*.nii*"))
-             for name in ("mc", "unwarped", "reg", "t1", "mni", "smooth", "masked")):
-        raise PipelineError("run directory already holds processed volumes; use a fresh run id")
+    # A second start in the same run folder would append a second copy of every CSV row (and the
+    # reference-score loader would count them twice).
+    started = [name for name in RUN_OUTPUT_FILES if (layout.run_dir / name).exists()]
+    started += [name + "/" for name in RUN_OUTPUT_DIRS
+                if (layout.run_dir / name).is_dir() and any((layout.run_dir / name).glob("*.nii*"))]
+    if started:
+        raise PipelineError(f"run directory {layout.run_dir} already holds outputs of an earlier start ({', '.join(started[:4])}"
+                            f"{', ...' if len(started) > 4 else ''}); use a fresh run id, or move that folder aside")
     layout.run_dir.mkdir(parents=True, exist_ok=True)
     marker.write_text(json.dumps(payload, indent=2))
 
@@ -291,7 +302,7 @@ def run_pipeline(settings: Settings, layout: RunLayout, score_queue=None, stop_e
 
     def compute(path: Path, scan: int, volume_idx: int) -> ResultEnvelope:
         ts = time.time()
-        raw_nii = convert_dicom(path, layout.raw_dir, volume_idx)
+        raw_nii = convert_dicom(path, layout.raw_dir, volume_idx, timeout=settings.pipeline.engine.dcm2niix_timeout_s)
         return ResultEnvelope(scan=scan, volume_idx=volume_idx, dicom_path=path, volume_timestamp=ts, success=True, raw_nii=raw_nii)
 
     def commit(env: ResultEnvelope) -> None:
@@ -323,9 +334,13 @@ def run_pipeline(settings: Settings, layout: RunLayout, score_queue=None, stop_e
             state.physio.start()
         state.physio.send_run_start()
 
+    def on_dropped(scan: int, reason: str) -> None:
+        outputs.append_dropped(layout.run_dir / "dropped_volumes_rt.csv", scan, reason)
+        put({"kind": "error", "volume_idx": scan, "timestamp": time.time(), "error": f"scan {scan} dropped: {reason}"})
+
     engine = OrderedEngine(compute, commit, max_workers=settings.pipeline.engine.max_workers,
                            commit_wait_timeout_s=settings.pipeline.engine.commit_wait_timeout_s,
-                           max_retries=settings.pipeline.engine.max_retries)
+                           max_retries=settings.pipeline.engine.max_retries, on_dropped=on_dropped)
     watcher = IncomingWatcher(int(layout.run), on_first_online_volume=on_first_online_volume)
     observer = Observer()
     observer.schedule(watcher, str(layout.incoming_root), recursive=False)

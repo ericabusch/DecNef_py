@@ -181,6 +181,10 @@ def test_prerequisites_and_provenance(tmp_path, monkeypatch):
     pipeline.validate_run_provenance(settings, lay, dec)
     assert lay.provenance_json.exists()
     pipeline.validate_run_provenance(settings, lay, dec)             # same settings: fine
+    (lay.run_dir / "scores.csv").write_text("volume_idx\n1\n")         # ... but not once a start wrote outputs (audit I6)
+    with pytest.raises(pipeline.PipelineError, match="earlier start"):
+        pipeline.validate_run_provenance(settings, lay, dec)
+    (lay.run_dir / "scores.csv").unlink()
     changed = settings_for(lay, dec, fieldmap={"epi_phase_encoding": "AP"})
     with pytest.raises(pipeline.PipelineError, match="fresh run"):
         pipeline.validate_run_provenance(changed, lay, dec)
