@@ -31,7 +31,7 @@ from .events import StageSchedule
 from .ingest import IncomingWatcher, convert_dicom, list_run_dicoms
 from .layout import RunLayout
 from .masks import final_output_kind, mask_provenance
-from .physio import FileBuffer, Receiver, ReceiverConfig
+from .physio import FileBuffer, PhysioError, Receiver, ReceiverConfig
 from .resampler import init_gpu_resampler
 from .rtpspy.rtp_volreg import RtpVolreg
 from .smoothing import prepare_smoother
@@ -180,6 +180,9 @@ def build_state(settings: Settings, layout: RunLayout, decoder_template: Optiona
         if ph.mode == "file":
             if ph.file is None:
                 raise PipelineError("physio.mode=file requires physio.file")
+            if Path(ph.file).exists() and Path(ph.file).stat().st_size > 0 and not ph.listener:
+                log.warning("[BIOPAC] physio.file %s already holds data before this run starts; if another program "
+                            "appends several runs to it, earlier runs' rows will be read as this run's volumes", ph.file)
             rtp_physio = FileBuffer(ph.file, timeout=ph.timeout, expected_regressors=n_reg, poll_interval=ph.poll_interval)
         else:
             physio = Receiver(ReceiverConfig(host=ph.host, port=ph.port, timeout=ph.timeout if start_physio else 0.0,
@@ -187,7 +190,10 @@ def build_state(settings: Settings, layout: RunLayout, decoder_template: Optiona
                                              subject=layout.sub, day=layout.day, run=layout.run,
                                              output_path=layout.biopac_regressors_csv))
             if start_physio:
-                physio.start()
+                try:
+                    physio.start(strict=True)       # a port that cannot be bound would zero-fill every regressor
+                except PhysioError as exc:
+                    raise PipelineError(str(exc)) from exc
             rtp_physio = physio
         phys_reg = ph.phys_reg
 

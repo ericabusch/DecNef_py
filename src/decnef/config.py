@@ -509,6 +509,10 @@ def migrate_legacy(old: dict, *, base_data=None, incoming_root=None, decoder_tem
         out["paths"]["incoming_root"] = str(incoming_root)
     if decoder_template is not None:
         out["decoder"]["template"] = str(decoder_template)
+    if "enable_biopac_physio" not in old:
+        logging.getLogger(__name__).warning(
+            "legacy settings omit enable_biopac_physio: the old pipeline defaulted it to true, the new default "
+            "physio.enable is false; set physio.enable explicitly if this study records physiology")
     if skipped:
         logging.getLogger(__name__).warning("legacy keys with no equivalent were skipped (the old loader ignored them too): %s", skipped)
     return out

@@ -32,18 +32,23 @@ pipeline:
   TR: 1.4                          # required
   analysis_space: mni              # epi | t1 | mni
   voxel_norm_ref_volumes: 20       # warm-up window: regression readiness / voxel normalisation
-  skip_first_trs: 0                # volumes excluded from FD/censoring and labelled pre_label (one setting for everything)
+  skip_first_trs: 0                # non-steady-state volumes: no FD/DVARS flag, kept out of the regression fit and the
+                                   # normalisation reference (reg_ready false), labelled pre_label (one setting for everything)
   smoothing_fwhm_mm: 0.0
   motion:
-    enable_regression: true        # (old enable_motion_regression)
-    mot_reg: mot6
-    max_poly_order: inf
+    enable_regression: true        # the nuisance GLM on/off (old enable_motion_regression); off = voxel normalisation
+    mot_reg: mot6                  # motion regressors in that GLM: none | mot6 | mot12 | dmot6 (case-insensitive).
+                                   # none = regression with polynomials / WM / Vent / GS / physio but no motion
+    max_poly_order: inf            # inf, or a whole number (kept an int; 2.5 is refused)
     brain_radius_mm: 50.0          # FD radius (was hardcoded)
     volreg_mode: heptic            # RtpVolreg regmode (was hardcoded)
   censor:
     fd:    {enable: true, thr: 0.3}                                   # (old enable_fd_censor_reg, fd_thr)
     dvars: {enable: true, thr_robust_z: 3.0, warmup: 20, mask_source: ref_mask}
     plus1: true                    # also censor the volume after a spike (old censor_plus1)
+    regress_spikes: false          # true: each flagged volume gets a spike regressor in the GLM (needs enable_regression);
+                                   # false: flags are only recorded (regression_status_rt.csv and the score event's
+                                   # censored / fd_censor / dvars_censor), scores are unchanged
   nuisance: {use_gs: false, use_wm: true, use_vent: true}
   mask:
     analysis_mask: whole_brain     # whole_brain | cortical_gm | custom
@@ -61,6 +66,7 @@ pipeline:
     max_workers: 6                 # dcm2niix threads (<= 10)
     commit_wait_timeout_s: 1.0     # skip a scan that was seen but never arrived, once a newer one is ready
     max_retries: 3                 # dcm2niix retries
+    dcm2niix_timeout_s: 10.0       # a dcm2niix call is killed after this (then retried)
     rt_max_scan_length: 2000
     stage_timing: false            # write stage_timing_rt.csv (filesystem event -> dcm2niix -> every ordered stage)
   truncate_t1_to_epi_fov: true     # used by the rs_pca plugin's T1 reference
@@ -93,7 +99,10 @@ qc:
   timing_plot: false               # plot when each volume arrived from the scanner (gap vs TR, offset from schedule);
                                    # records stage_timing_rt.csv even with pipeline.engine.stage_timing: false
   pattern_correlation: false       # per volume: Pearson r across decoder voxels, final volume vs decoder.pattern
-                                   # -> decoder_pattern_rt.csv
+                                   # -> decoder_pattern_rt.csv. Without decoder.pattern the reference is the ROI
+                                   # file's 5th column, which preparation fills with the mean EPI: then r measures
+                                   # how much the volume still looks like the mean image (a stability check), not
+                                   # similarity to the training pattern
   live_plots: false                # also redraw the enabled plots in a window during the run
                                    # (PNGs go to <run>/plots/ at the end either way; again any time: decnef plot RUN_DIR)
 
@@ -114,3 +123,22 @@ Validation: choices are checked (and case-folded where the old code did),
 Values can also be built in Python: `decnef.config.from_dict({...})`, and a
 launcher may set `settings.stages` / `settings.pipeline.voxel_norm_ref_volumes`
 before `start_session` (see `examples/nf_events_launcher.py`).
+
+
+## Censoring and motion regression are options
+
+| Want | Settings |
+|---|---|
+| No GLM at all (voxel normalisation) | `pipeline.motion.enable_regression: false` |
+| GLM without motion regressors | `enable_regression: true`, `mot_reg: none` |
+| GLM with motion regressors | `mot_reg: mot6` (or `mot12`, `dmot6`) |
+| Record FD/DVARS flags only (default) | `censor.fd.enable` / `censor.dvars.enable` true, `censor.regress_spikes: false` |
+| Censor flagged volumes in the GLM | `censor.regress_spikes: true` (needs `enable_regression: true`) |
+| No flags at all | `censor.fd.enable: false`, `censor.dvars.enable: false` |
+
+Every score event carries `censored`, `fd_censor` and `dvars_censor`, so a task can choose to
+ignore censored volumes in any of these modes. With `regress_spikes`, a censored volume's own
+residual is zero (the spike regressor absorbs it), so its score is the decoder bias. The 2026-12 audit's
+simulation measured what each choice costs in recovered signal:
+motion regressors removed most of a task signal that was slightly correlated with motion, while
+WM/ventricle regressors and polynomials cost almost nothing.

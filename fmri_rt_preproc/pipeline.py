@@ -633,8 +633,8 @@ class FMRIRealtimePreprocessor:
               --winsorize-image-intensities [0.005,0.995] \
               --use-histogram-matching 0 \
               --write-composite-transform 1 \
-              --initial-moving-transform [{epi_mean}, {t1_n4}, 1] \
-              --masks [{epi_mask_mean}, {t1_combined}] \
+              --initial-moving-transform [{t1_n4}, {epi_mean}, 1] \
+              --masks [{t1_combined}, {epi_mask_mean}] \
               \
               --transform Affine[0.1] \
               --metric MI[{t1_n4}, {epi_mean}, 1, 32, Regular, 0.2] \

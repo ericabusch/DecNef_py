@@ -163,3 +163,17 @@ def test_constructor_validates_the_mode(tmp_path, monkeypatch):
     cfg.to_json(tmp_path / "config.json")
     saved = json.loads((tmp_path / "config.json").read_text())
     assert saved["registration_mode"] == "partial_epi" and saved["partial_epi_syn"] is True
+
+
+def test_full_brain_registration_lists_fixed_then_moving(tmp_path, monkeypatch):
+    """Audit I4 (as upstream registration.py): T1 is the fixed image (MI[T1, EPI]), so the initial
+    transform and the masks must be [T1, EPI] too."""
+    calls = []
+    monkeypatch.setattr(P, "run", lambda cmd, *a, **k: calls.append(cmd))
+    pipe, epi, mask = _pipe(tmp_path, mode="full_brain")
+    pipe._register_epi_to_t1(tmp_path, epi, mask)
+    script = calls[0][2]
+    t1 = str(pipe.anat_dir / "T1_N4.nii")
+    assert f"--initial-moving-transform [{t1}, {epi}, 1]" in script
+    masks = script.split("--masks [", 1)[1].split("]", 1)[0].split(", ")
+    assert masks[0] != str(mask) and masks[1] == str(mask)

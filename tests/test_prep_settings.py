@@ -114,3 +114,18 @@ def test_decnef_config_accepts_registration_threads(tmp_path):
     assert settings(3).pipeline.registration_threads == 3
     with pytest.raises(ConfigError):
         settings(0)
+
+
+def test_merged_epi_gets_a_sidecar_for_the_phase_encoding_check(tmp_path):
+    """Audit I3: fslmerge writes no epi_4d.json, so validate_bold never compared the BOLD phase encoding."""
+    import json
+
+    import run_preproc
+
+    (tmp_path / "epi.nii.gz").write_bytes(b"")
+    (tmp_path / "epi.json").write_text(json.dumps({"PhaseEncodingDirection": "j-"}))
+    run_preproc._copy_epi_sidecar([tmp_path / "epi.nii.gz"], tmp_path / "epi_4d.json")
+    assert json.loads((tmp_path / "epi_4d.json").read_text())["PhaseEncodingDirection"] == "j-"
+    (tmp_path / "epi.json").write_text(json.dumps({"PhaseEncodingDirection": "j"}))
+    run_preproc._copy_epi_sidecar([tmp_path / "epi.nii.gz"], tmp_path / "epi_4d.json")   # never overwritten
+    assert json.loads((tmp_path / "epi_4d.json").read_text())["PhaseEncodingDirection"] == "j-"

@@ -23,6 +23,21 @@ def _is_dicom_like(p: Path) -> bool:
     return p.is_file() and p.suffix.lower() in DICOM_LIKE_SUFFIXES
 
 
+def _copy_epi_sidecar(epi_files, merged_json: Path) -> None:
+    """fslmerge writes no JSON sidecar, so the phase-encoding / readout check in validate_bold
+    (which reads epi_4d.json) never ran. Give the merged EPI the first input volume's sidecar."""
+    if merged_json.exists():
+        return
+    for f in epi_files:
+        src = f.with_name(f.name.removesuffix(".gz").removesuffix(".nii") + ".json")
+        if src.exists():
+            shutil.copyfile(src, merged_json)
+            log.info("Phase-encoding check uses %s (copied to %s)", src.name, merged_json.name)
+            return
+    log.warning("No JSON sidecar next to the EPI files: the BOLD phase-encoding direction cannot be checked "
+                "against the AP/PA calibration")
+
+
 def _convert_dicoms_if_needed(dicom_dir: Path, out_prefix: str) -> list[Path]:
     """Convert DICOM-like files in ``dicom_dir`` to NIfTI using dcm2niix if present."""
 
@@ -514,6 +529,7 @@ def main():
         run(["fslmerge", "-t", str(merged_epi)] + [str(f) for f in epi_files])
     else:
         log.info(f"Using existing merged EPI: {merged_epi}")
+    _copy_epi_sidecar(epi_files, run_dir / "epi_4d.json")
 
     # ------------------------------------------------------------------
     # 2) Build a config for this single run
