@@ -124,7 +124,7 @@ CLI, sharing the implementation with `decnef replay`:
 ```bash
 decnef simulate --config decnef.yaml --sub 00 --day 1 --run 4 --level scores --n-volumes 40
 decnef simulate --config decnef.yaml --sub 00 --day 1 --run 4 --level scanner --out /tmp/sim --tr 1.0
-decnef replay   --config decnef.yaml --sub 00 --day 1 --run 4 --from-dicoms /path/to/incoming/run4   # scanner level, recorded data
+decnef replay   --config decnef.yaml --sub 00 --day 1 --run 4 --replay-run 904 --dicom-dir /path/to/incoming --out /tmp/rep   # recorded run 4 -> run 904
 python examples/nf_events_launcher.py --config decnef.yaml --sub 00 --day 1 --run 4 --simulate scanner --sim-out /tmp/sim
 ```
 
@@ -132,6 +132,13 @@ python examples/nf_events_launcher.py --config decnef.yaml --sub 00 --day 1 --ru
 (`decnef.simulate.summarize_run`: `mean_on` / `mean_off` / `corr_with_signal`
 over the `reg_ready` volumes), which is the quick check that the injected
 signal came through the pipeline.
+
+Exit status of `decnef simulate` / `decnef replay`: **0** only if the run
+completed (no pipeline crash, no timeout), every expected volume was processed
+(a `score`/`tick` event: `--n-volumes`, or for a replay every recorded volume,
+cut to `--max-volumes`) and no volume reported an error; **1** otherwise,
+including when no volume was processed at all. The summary has
+`volumes_expected`, `volumes_ok` and `volumes_failed`.
 
 For unit tests, `Session(run_dir, pipeline_target, pipeline_args)` also
 accepts any module-level function as the pipeline

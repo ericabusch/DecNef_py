@@ -57,9 +57,19 @@ def cmd_run(a) -> int:
 REPLAY_FILES = ["scores.csv", "scores_z.csv", "regression_status_rt.csv", "fd_rt.csv", "motion_rt.1D", "session_metadata.json"]
 
 
-def _consume(session, n_expected, timeout_after_feed: float, feeder_alive, log_each: bool = True) -> tuple[int, bool]:
+class ConsumeResult(tuple):
+    """(n_seen, failed) plus per-kind counts: n_ok (score/tick events = volumes processed), n_errors
+    (per-volume error events). Unpacks as the old (n_seen, failed) pair."""
+
+    def __new__(cls, n_seen: int, failed: bool, n_ok: int = 0, n_errors: int = 0):
+        self = super().__new__(cls, (n_seen, failed))
+        self.n_seen, self.failed, self.n_ok, self.n_errors = n_seen, failed, n_ok, n_errors
+        return self
+
+
+def _consume(session, n_expected, timeout_after_feed: float, feeder_alive, log_each: bool = True) -> ConsumeResult:
     """Headless consumer: print each event, stop after the last expected volume (or a timeout once feeding ended)."""
-    seen, deadline, failed, done = set(), None, False, False
+    seen, ok, errors, deadline, failed, done = set(), set(), set(), None, False, False
     last_event = time.time()
     # poll() rather than scores(): the deadline must fire even if the pipeline never emits anything
     while not done:
@@ -67,6 +77,7 @@ def _consume(session, n_expected, timeout_after_feed: float, feeder_alive, log_e
             last_event = time.time()
             if ev.volume_idx is not None and ev.kind in ("score", "tick", "error"):
                 seen.add(ev.volume_idx)
+                (errors if ev.kind == "error" else ok).add(ev.volume_idx)
                 if log_each:
                     extra = f"score={ev.score_raw:.4f} reg_ready={ev.reg_ready} stage={ev.stage}" if ev.kind == "score" else ev.kind
                     if ev.kind == "error":
@@ -87,7 +98,16 @@ def _consume(session, n_expected, timeout_after_feed: float, feeder_alive, log_e
             failed = True
             break
         time.sleep(0.05)
-    return len(seen), failed
+    return ConsumeResult(len(seen), failed, len(ok - errors), len(errors))
+
+
+def run_exit_code(result: ConsumeResult, n_expected: int) -> int:
+    """`decnef simulate` / `decnef replay` exit status: 0 only if the run completed (no pipeline error, no
+    timeout), every expected volume was processed (score/tick event) and no volume reported an error;
+    1 otherwise (including: nothing processed at all)."""
+    if result.failed or result.n_errors or result.n_ok == 0 or result.n_ok < n_expected:
+        return 1
+    return 0
 
 
 def cmd_simulate(a) -> int:
@@ -103,13 +123,21 @@ def cmd_simulate(a) -> int:
     cfg = SessionConfig(settings, a.sub, a.day, str(a.run), ap_block=a.ap_block, pa_block=a.pa_block, stop_timeout_s=30.0)
     with start_session(cfg, simulate=sim) as session:
         log.info("[sim] level=%s out_dir=%s run_dir=%s", a.level, session.simulation.out_dir, session.run_dir)
-        n_expected = a.n_volumes if not a.from_dicoms else (a.n_volumes or 10 ** 9)
+        n_expected = a.n_volumes
+        if a.from_dicoms:          # a replay delivers exactly the recorded volumes (already cut to --max-volumes)
+            items = getattr(session.feeder, "items", None)
+            n_expected = len(items) if isinstance(items, (list, tuple)) else (a.n_volumes or 10 ** 9)
         feeder_alive = (lambda: session.feeder is not None and session.feeder.is_alive())
-        n_seen, failed = _consume(session, n_expected, a.timeout, feeder_alive, log_each=not a.quiet)
+        result = _consume(session, n_expected, a.timeout, feeder_alive, log_each=not a.quiet)
     summary = summarize_run(session.run_dir, settings, sim)
-    summary.update({"volumes_seen": n_seen, "out_dir": str(session.simulation.out_dir), "exit_codes": session.exit_codes})
+    summary.update({"volumes_seen": result.n_seen, "volumes_expected": n_expected, "volumes_ok": result.n_ok,
+                    "volumes_failed": result.n_errors, "out_dir": str(session.simulation.out_dir), "exit_codes": session.exit_codes})
     print(json.dumps(summary, indent=2))
-    return 0 if (not failed and n_seen >= (a.n_volumes if not a.from_dicoms else 1)) else 1
+    code = run_exit_code(result, n_expected)
+    if code:
+        log.error("[sim] FAILED: %d/%d volumes processed, %d with errors%s", result.n_ok, n_expected, result.n_errors,
+                  " (pipeline error or timeout)" if result.failed else "")
+    return code
 
 
 def cmd_replay(a) -> int:

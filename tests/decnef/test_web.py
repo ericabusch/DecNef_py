@@ -109,8 +109,16 @@ def test_builtin_command_lines(tmp_path):
     form = {"config": "/c/p.yaml", "sub": "1", "day": "2", "run": "3", "ap_block": "4", "pa_block": "5"}
     run = W.builtin_command("decnef_run", dict(form, incoming="/in"), tmp_path)
     assert run[1:4] == ["-m", "decnef.cli", "run"] and run[run.index("--ap-block") + 1] == "4" and run[-1] == "/in"
-    rep = W.builtin_command("decnef_replay", dict(form, dicom_dir="/d", source_run="6"), tmp_path)
-    assert rep[rep.index("--out") + 1] == str(tmp_path) and rep[rep.index("--source-run") + 1] == "6"
+    rep = W.builtin_command("decnef_replay", dict(form, dicom_dir="/d", replay_run="906", max_volumes="10"), tmp_path)
+    assert rep[rep.index("--out") + 1] == str(tmp_path) and rep[rep.index("--replay-run") + 1] == "906"
+    # I24: the dashboard's replay command line is one `decnef replay` accepts
+    from decnef.cli import build_parser
+    a = build_parser().parse_args(rep[3:])
+    assert (a.run, a.replay_run, a.max_volumes, str(a.dicom_dir), a.ap_block) == (3, 906, 10, "/d", 4)
+    with pytest.raises(ValueError, match="replay_run"):
+        W.builtin_command("decnef_replay", dict(form, dicom_dir="/d"), tmp_path)
+    sim = W.builtin_command("decnef_simulate", form, tmp_path)
+    build_parser().parse_args(sim[3:])
 
 
 # ----------------------------------------------------------------------------- over HTTP

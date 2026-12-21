@@ -65,6 +65,9 @@ panel.
 
 **Run.** Start `decnef run` (live scanner data), `decnef simulate` or `decnef
 replay`, or a task launcher (below), with a config from the configs folder.
+For a replay, *run* is the run field of the recorded DICOM names and
+*replay_run* the new run id written under the job's folder (as `decnef replay
+--run R --replay-run N`); *max_volumes* is optional.
 One job at a time. **Stop** sends Ctrl-C (the ordered shutdown), then
 terminates after 15 s. The Log tab shows the job's output.
 

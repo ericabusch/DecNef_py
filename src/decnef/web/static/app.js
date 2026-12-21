@@ -392,7 +392,8 @@ async function initRunTab() {
   buildLauncherFields();
 }
 const FIELD_HELP = { incoming: "incoming DICOM folder (default: paths.incoming_root)", dicom_dir: "folder of the recorded run's DICOMs",
-  source_run: "run field of the recorded DICOM names", tr: "pacing in s (default: pipeline.TR)", n_volumes: "volumes to simulate" };
+  run: "run id (replay: run field of the recorded DICOM names)", replay_run: "new run id to write the replay into",
+  max_volumes: "replay only the first N volumes (default: all)", tr: "pacing in s (default: pipeline.TR)", n_volumes: "volumes to simulate" };
 function buildLauncherFields() {
   const spec = launchers[$("#launcher-select").value] || { fields: [] }, box = $("#launcher-fields");
   const saved = JSON.parse(localStorage.getItem("decnefRunForm") || "{}");

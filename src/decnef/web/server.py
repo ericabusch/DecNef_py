@@ -290,7 +290,8 @@ BUILTIN_LAUNCHERS = {
     "decnef_simulate": {"label": "decnef simulate (synthetic scanner data)",
                         "fields": ["config", "sub", "day", "run", "n_volumes", "tr"]},
     "decnef_replay": {"label": "decnef replay (a recorded run's DICOMs)",
-                      "fields": ["config", "sub", "day", "run", "ap_block", "pa_block", "dicom_dir", "source_run", "tr"]},
+                      "fields": ["config", "sub", "day", "run", "replay_run", "ap_block", "pa_block", "dicom_dir", "max_volumes",
+                                 "tr"]},
 }
 
 
@@ -306,9 +307,14 @@ def builtin_command(name: str, form: dict, out_dir: Path) -> list:
                       "--n-volumes", str(form.get("n_volumes") or 60)]
         return cmd + (["--tr", str(form["tr"])] if form.get("tr") else [])
     if name == "decnef_replay":
-        cmd = base + ["replay", *common, "--dicom-dir", form["dicom_dir"], "--out", str(out_dir)]
-        if form.get("source_run"):
-            cmd += ["--source-run", str(form["source_run"])]
+        # `decnef replay`: --run is the run field of the recorded DICOM names, --replay-run the new run id
+        for key in ("dicom_dir", "replay_run"):
+            if not form.get(key):
+                raise ValueError(f"{key} is required for a replay")
+        cmd = base + ["replay", *common, "--replay-run", str(form["replay_run"]), "--dicom-dir", form["dicom_dir"],
+                      "--out", str(out_dir)]
+        if form.get("max_volumes"):
+            cmd += ["--max-volumes", str(form["max_volumes"])]
         return cmd + (["--tr", str(form["tr"])] if form.get("tr") else [])
     raise KeyError(name)
 
