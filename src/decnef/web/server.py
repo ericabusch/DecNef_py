@@ -198,21 +198,35 @@ def last_volume_idx(run_dir: Path) -> Optional[int]:
 
 
 def read_new_rows(path: Path, offset: int) -> dict:
-    """CSV rows added since `offset` (bytes), complete lines only; the header when offset == 0."""
+    """CSV rows added since `offset` (bytes), complete lines only; the header when reading from 0.
+
+    `from` is the offset actually read from: the client appends rows only if it equals the offset it
+    holds (a late or repeated response is dropped instead of duplicating rows). An offset that cannot
+    belong to this file (past its end, negative, or not just after a newline: the file was replaced)
+    restarts at 0 with `reset: true` and the header, so the client rebuilds the table."""
     if not path.exists():
-        return {"offset": 0, "rows": [], "missing": True}
+        return {"offset": 0, "from": 0, "rows": [], "missing": True}
     size = path.stat().st_size
-    if offset > size:                                   # the file was replaced: start again
-        offset = 0
+    reset = False
     with open(path, "rb") as f:
+        if offset < 0 or offset > size:
+            reset = True
+        elif offset > 0:
+            f.seek(offset - 1)
+            reset = f.read(1) != b"\n"
+        if reset:
+            offset = 0
         f.seek(offset)
         chunk = f.read(min(size - offset, MAX_CHUNK))
     end = chunk.rfind(b"\n")
+    out = {"offset": offset, "from": offset, "rows": []}
+    if reset:
+        out["reset"] = True
     if end < 0:
-        return {"offset": offset, "rows": []}
+        return out
     text = chunk[: end + 1].decode("utf-8", errors="replace")
     rows = list(csv.reader(io.StringIO(text)))
-    out = {"offset": offset + end + 1}
+    out["offset"] = offset + end + 1
     if offset == 0 and rows:
         out["header"], rows = rows[0], rows[1:]
     out["rows"] = rows
@@ -281,7 +295,32 @@ class Job:
         alive = self.alive()
         return {"id": self.id, "label": self.label, "cmd": self.cmd, "cwd": self.cwd, "config": self.config,
                 "watch": self.watch, "started": self.started, "pid": self.pid, "alive": alive,
-                "returncode": self.returncode, "stop_requested": self.stop_requested, "log": str(self.log_path)}
+                "returncode": self.returncode, "stop_requested": self.stop_requested, "log": str(self.log_path),
+                "reattached": self._proc is None}
+
+    def record(self) -> dict:
+        """What is persisted (jobs.json) so a restarted dashboard can re-attach to a running job."""
+        return {"id": self.id, "label": self.label, "cmd": self.cmd, "cwd": self.cwd, "config": self.config,
+                "watch": self.watch, "started": self.started, "pid": self.pid, "pgid": self.pgid,
+                "returncode": self.returncode, "stop_requested": self.stop_requested, "log": str(self.log_path),
+                "alive": self.alive()}
+
+    @classmethod
+    def from_record(cls, rec: dict) -> "Job":
+        job = cls(rec["id"], rec.get("label", ""), rec.get("cmd", []), rec.get("cwd", ""), Path(rec["log"]),
+                  rec.get("config"), rec.get("watch"))
+        job.started = rec.get("started", job.started)
+        job.returncode, job.stop_requested = rec.get("returncode"), bool(rec.get("stop_requested"))
+        pid, pgid = rec.get("pid"), rec.get("pgid")
+        # re-attach only if that pid is still the job: alive and still leading the job's process group
+        # (a job is started as its own session, pgid == pid; a recycled pid would not match)
+        if rec.get("alive") and pid and pgid:
+            try:
+                if os.getpgid(pid) == pgid:
+                    job.pid, job.pgid = pid, pgid
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        return job
 
 
 BUILTIN_LAUNCHERS = {
@@ -345,6 +384,42 @@ class Dashboard:
         self.lock = threading.Lock()
         self._runs_cache: tuple[float, list] = (0.0, [])
         self._slice_cache: dict = {}
+        self.jobs_file = self.jobs_dir / "jobs.json"
+        self._saved_state = None
+        self._load_jobs()
+
+    # -- job metadata survives a dashboard restart
+    def _load_jobs(self) -> None:
+        if not self.jobs_file.exists():
+            return
+        try:
+            records = json.loads(self.jobs_file.read_text())
+        except (OSError, ValueError) as exc:
+            log.warning("[WEB] could not read %s: %s", self.jobs_file, exc)
+            return
+        for rec in records if isinstance(records, list) else []:
+            try:
+                job = Job.from_record(rec)
+            except (KeyError, TypeError) as exc:
+                log.warning("[WEB] skipped a job record in %s: %s", self.jobs_file, exc)
+                continue
+            self.jobs[job.id] = job
+            if job.alive():
+                log.info("[WEB] re-attached to running job %s (pid %s)", job.id, job.pid)
+
+    def save_jobs(self, force: bool = False) -> None:
+        """Write jobs.json (the last 50 jobs) when anything changed (alive/returncode/stop)."""
+        records = [j.record() for j in list(self.jobs.values())[-50:]]
+        state = [(r["id"], r["alive"], r["returncode"], r["stop_requested"]) for r in records]
+        if not force and state == self._saved_state:
+            return
+        tmp = self.jobs_file.with_name(self.jobs_file.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(records, indent=1, default=str))
+            os.replace(tmp, self.jobs_file)
+            self._saved_state = state
+        except OSError as exc:
+            log.warning("[WEB] could not write %s: %s", self.jobs_file, exc)
 
     @staticmethod
     def _load_launchers(path: Path) -> dict:
@@ -417,7 +492,8 @@ class Dashboard:
         return self.configs_dir / name
 
     def configs_in_use(self) -> set:
-        return {j.config for j in self.jobs.values() if j.alive() and j.config}
+        """Resolved paths (str) of the config files of running jobs."""
+        return {str(Path(j.config).resolve()) for j in self.jobs.values() if j.alive() and j.config}
 
     # -- jobs
     def start_job(self, launcher: str, form: dict) -> Job:
@@ -427,9 +503,9 @@ class Dashboard:
             job_id = time.strftime("%Y%m%d-%H%M%S")
             out_dir = self.jobs_dir / job_id
             form = {k: (str(v).strip() if v is not None else "") for k, v in form.items()}
-            config = form.get("config")
-            if config:
-                form["config"] = str(self.config_path(config))
+            if form.get("config"):
+                form["config"] = str(self.config_path(form["config"]).resolve())
+            config = form.get("config") or None          # the job records the resolved path (configs_in_use)
             if launcher in BUILTIN_LAUNCHERS:
                 for key in ("config", "sub", "day", "run"):
                     if not form.get(key):
@@ -448,6 +524,7 @@ class Dashboard:
             job = Job(job_id, self.launchers[launcher]["label"], cmd, cwd, out_dir / "job.log", config, watch)
             self._spawner.submit(job.start).result()
             self.jobs[job_id] = job
+            self.save_jobs(force=True)
             self._runs_cache = (0.0, [])
             log.info("[WEB] started job %s: %s", job_id, " ".join(cmd))
             return job
@@ -551,6 +628,7 @@ class Handler(BaseHTTPRequestHandler):
     def _get_api(self, path, q):
         app = self.app
         if path == "/api/status":
+            app.save_jobs()
             return self._json({"jobs": [j.to_dict() for j in app.jobs.values()], "time": time.time(),
                                "watch": [str(r) for r in app.watch_roots()], "configs_dir": str(app.configs_dir)})
         if path == "/api/runs":
@@ -595,10 +673,14 @@ class Handler(BaseHTTPRequestHandler):
             job = app.jobs[q["id"]]
             offset = int(q.get("offset", 0))
             size = job.log_path.stat().st_size if job.log_path.exists() else 0
+            if not job.log_path.exists():
+                return self._json({"offset": 0, "text": ""})
+            offset = min(max(0, offset), size)
             with open(job.log_path, "rb") as f:
-                f.seek(min(offset, size))
-                text = f.read(min(size - offset, 200_000)).decode(errors="replace")
-            return self._json({"offset": offset + len(text.encode()), "text": text})
+                f.seek(offset)
+                raw = f.read(min(size - offset, 200_000))
+            # the next offset counts the bytes read, not the re-encoded text (errors="replace" changes lengths)
+            return self._json({"offset": offset + len(raw), "text": raw.decode(errors="replace")})
         return self._error(HTTPStatus.NOT_FOUND, f"unknown endpoint {path}")
 
     def do_POST(self):
@@ -633,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
 
             target = app.config_path(body["name"])
             settings = from_dict(body["values"])                     # raises: nothing is written
-            if str(target) in app.configs_in_use():
+            if str(target.resolve()) in app.configs_in_use():
                 raise RuntimeError(f"{target.name} is used by the running job; save under another name")
             if target.exists():
                 if not body.get("overwrite"):
@@ -647,6 +729,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(job.to_dict())
         if path == "/api/jobs/stop":
             app.jobs[body["id"]].stop()
+            app.save_jobs(force=True)
             return self._json({"stopping": body["id"]})
         return self._error(HTTPStatus.NOT_FOUND, f"unknown endpoint {path}")
 
