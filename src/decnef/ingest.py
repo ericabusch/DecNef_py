@@ -15,7 +15,7 @@ from typing import Optional
 
 from watchdog.events import FileSystemEventHandler
 
-from .tools import run
+from . import tools
 
 log = logging.getLogger(__name__)
 DCM2NIIX_RETRIES = 3
@@ -52,10 +52,12 @@ def convert_dicom(dicom_path: Path, raw_dir: Path, volume_idx: int, timeout: Opt
     raw_nii = raw_dir / f"vol_{volume_idx:05d}.nii"
     if raw_nii.exists():
         return raw_nii
+    name = f"vol_{volume_idx:05d}"
     for attempt in range(1, DCM2NIIX_RETRIES + 1):
-        run(["dcm2niix", "-z", "n", "-s", "y", "-a", "y", "-b", "y", "-v", "0",
-             "-f", f"vol_{volume_idx:05d}", "-o", str(raw_dir), str(dicom_path)], timeout=timeout)
-        produced = sorted(raw_dir.glob(f"vol_{volume_idx:05d}*.nii*"))
+        # via a local scratch folder: dcm2niix refuses NAS output folders (see tools.dcm2niix)
+        tools.dcm2niix(["-z", "n", "-s", "y", "-a", "y", "-b", "y", "-v", "0", "-f", name], [dicom_path], raw_dir,
+                       timeout=timeout)
+        produced = sorted(raw_dir.glob(f"{name}*.nii*"))
         if produced:
             return produced[0]
         log.warning("[DICOM] vol %05d: dcm2niix produced no output (attempt %d/%d)", volume_idx, attempt, DCM2NIIX_RETRIES)

@@ -82,15 +82,19 @@ class ConsumeResult(tuple):
 
 
 def _consume(session, n_expected, timeout_after_feed: float, feeder_alive, log_each: bool = True) -> ConsumeResult:
-    """Headless consumer: print each event, stop after the last expected volume (or a timeout once feeding ended)."""
-    seen, ok, errors, deadline, failed, done = set(), set(), set(), None, False, False
-    last_event = time.time()
+    """Headless consumer: print each event, stop after the last expected volume, or give up after
+    `timeout_after_feed` s without a processed volume once feeding ended (or without any event at all).
+    The countdown restarts with every processed volume: a pipeline still working through a backlog (the
+    replay feeds faster than it processes) is not cut off."""
+    seen, ok, errors, feed_ended, failed, done = set(), set(), set(), False, False, False
+    last_event = last_volume = time.time()
     # poll() rather than scores(): the deadline must fire even if the pipeline never emits anything
     while not done:
         for ev in session.poll():
             last_event = time.time()
             if ev.volume_idx is not None and ev.kind in ("score", "tick", "error"):
                 seen.add(ev.volume_idx)
+                last_volume = last_event
                 (errors if ev.kind == "error" else ok).add(ev.volume_idx)
                 if log_each:
                     extra = f"score={ev.score_raw:.4f} reg_ready={ev.reg_ready} stage={ev.stage}" if ev.kind == "score" else ev.kind
@@ -105,10 +109,11 @@ def _consume(session, n_expected, timeout_after_feed: float, feeder_alive, log_e
                 failed = done = True
         if done:
             break
-        if not feeder_alive():
-            deadline = deadline or time.time() + timeout_after_feed
-        if (deadline and time.time() > deadline) or time.time() - last_event > timeout_after_feed:
-            log.error("[sim] timeout: %d/%d volumes seen, nothing from the pipeline for %.0f s", len(seen), n_expected, timeout_after_feed)
+        if not feed_ended and not feeder_alive():
+            feed_ended, last_volume = True, max(last_volume, time.time())   # the countdown starts when feeding ends
+        now = time.time()
+        if (feed_ended and now - last_volume > timeout_after_feed) or now - last_event > timeout_after_feed:
+            log.error("[sim] timeout: %d/%d volumes seen, no volume processed for %.0f s", len(seen), n_expected, timeout_after_feed)
             failed = True
             break
         time.sleep(0.05)
@@ -345,7 +350,8 @@ def build_parser() -> argparse.ArgumentParser:
     sm.add_argument("--seed", type=int, default=0)
     sm.add_argument("--from-dicoms", type=Path, default=None, help="scanner level: replay a recorded run's DICOMs instead of the phantom")
     sm.add_argument("--source-run", type=int, default=None, help="run field of the recorded DICOM names (with --from-dicoms)")
-    sm.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the last volume after feeding ended")
+    sm.add_argument("--timeout", type=float, default=120.0,
+                    help="after feeding ended: give up after this many seconds without a processed volume")
     sm.add_argument("--quiet", action="store_true", help="do not print every event")
     sm.set_defaults(func=cmd_simulate)
 
@@ -358,7 +364,8 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--tr", type=float, default=None,
                     help="seconds between arrivals (default: pipeline.TR). Pacing only: the pipeline keeps pipeline.TR")
     rp.add_argument("--max-volumes", type=int, default=None)
-    rp.add_argument("--timeout", type=float, default=120.0)
+    rp.add_argument("--timeout", type=float, default=120.0,
+                    help="after feeding ended: give up after this many seconds without a processed volume")
     rp.set_defaults(func=cmd_replay)
 
     pl = sub.add_parser("plot", help="write the QC plots (arrival timing, decoder pattern correlation) into RUN_DIR/plots/")

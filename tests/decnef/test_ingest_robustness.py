@@ -20,7 +20,7 @@ def test_convert_dicom_passes_the_timeout(tmp_path, monkeypatch):
         seen["timeout"] = timeout
         raise tools.ToolError("command timed out")
 
-    monkeypatch.setattr(ingest, "run", fake_run)
+    monkeypatch.setattr(tools, "run", fake_run)          # convert_dicom -> tools.dcm2niix -> tools.run
     with pytest.raises(tools.ToolError):
         ingest.convert_dicom(tmp_path / "001_000001_000001.dcm", tmp_path, 1, timeout=2.5)
     assert seen["timeout"] == 2.5

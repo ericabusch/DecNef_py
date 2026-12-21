@@ -281,6 +281,37 @@ def _ev(kind, v=None, source="pipeline", **meta):
     return ScoreEvent(kind=kind, source=source, volume_idx=v, meta=meta)
 
 
+class _PacedSession:
+    """One tick every `gap` s for volumes 1..n, then silence: a pipeline working through a backlog."""
+    def __init__(self, n, gap):
+        import time
+        self.n, self.gap, self.t0 = n, gap, time.time()
+        self.sent = 0
+
+    def poll(self):
+        import time
+        due = min(self.n, int((time.time() - self.t0) / self.gap))
+        out = [_ev("tick", v) for v in range(self.sent + 1, due + 1)]
+        self.sent = max(self.sent, due)
+        return out
+
+
+def test_consume_waits_while_the_backlog_drains():
+    """Feeding has ended but volumes keep coming (every 0.1 s for ~1 s): a 0.3 s timeout must not cut the
+    run off, because it counts from the last processed volume, not from the end of feeding."""
+    from decnef.cli import _consume, run_exit_code
+
+    res = _consume(_PacedSession(10, 0.1), 10, 0.3, lambda: False, log_each=False)
+    assert not res.failed and res.n_ok == 10 and run_exit_code(res, 10) == 0
+
+
+def test_consume_still_times_out_when_the_pipeline_stalls():
+    from decnef.cli import _consume, run_exit_code
+
+    res = _consume(_PacedSession(3, 0.05), 10, 0.3, lambda: False, log_each=False)   # 3 volumes, then nothing
+    assert res.failed and res.n_ok == 3 and run_exit_code(res, 10) == 1
+
+
 def test_consume_counts_and_exit_code():
     from decnef.cli import _consume, run_exit_code
 

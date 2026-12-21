@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -60,3 +61,36 @@ def env_with(**extra: str) -> dict:
     env = dict(os.environ)
     env.update({k: str(v) for k, v in extra.items()})
     return env
+
+
+def scratch_root() -> Optional[str]:
+    """/dev/shm (RAM, local) when available, else the system temp folder."""
+    shm = Path("/dev/shm")
+    return str(shm) if shm.is_dir() and os.access(shm, os.W_OK) else None
+
+
+def place_files(files: Sequence[Path], out_dir: Path) -> list[Path]:
+    """Copy `files` into `out_dir` (same names) and return the new paths. Each file is written under a
+    temporary name and renamed into place, NIfTIs last, so a NIfTI in out_dir is always complete and its
+    sidecar is already there."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(files, key=lambda f: (".nii" in f.name, f.name))
+    placed = []
+    for f in ordered:
+        part = out_dir / f".{f.name}.part"
+        shutil.copyfile(f, part)
+        os.replace(part, out_dir / f.name)
+        placed.append(out_dir / f.name)
+    return sorted(placed)
+
+
+def dcm2niix(args: Sequence[str], inputs: Sequence[str | Path], out_dir: Path,
+             timeout: Optional[float] = None) -> list[Path]:
+    """Run `dcm2niix <args> -o <scratch> <inputs>` and move every file it writes into `out_dir`; returns the
+    moved paths (NIfTIs and sidecars), sorted. dcm2niix never writes to `out_dir` itself: before converting it
+    checks its output folder with access(W_OK), which on the lab NAS (NFS v3, /SINLAB/...) answers "not
+    writable" although writes succeed, and it then refuses ("Unable to write to output folder")."""
+    with tempfile.TemporaryDirectory(prefix="dcm2niix_", dir=scratch_root()) as tmp:
+        run(["dcm2niix", *args, "-o", tmp, *inputs], timeout=timeout)
+        return place_files([f for f in Path(tmp).iterdir() if f.is_file()], out_dir)
