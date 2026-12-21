@@ -48,6 +48,8 @@ class MotionConfig:
     max_poly_order: float = math.inf    # inf, or a whole number (kept an int: a float order disabled the GLM)
     brain_radius_mm: float = 50.0       # FD radius (was hardcoded)
     volreg_mode: str = "heptic"         # RtpVolreg regmode (was hardcoded)
+    glm_wait_volumes: Optional[int] = None  # volumes the cumulative GLM collects before its first fit (reg_ready from the
+                                        # next one); RtpRegress raises it to n_regressors + 1. None = voxel_norm_ref_volumes - 1
 
 
 @dataclass
@@ -120,6 +122,9 @@ class PipelineConfig:
     voxel_norm_ref_volumes: int = 1     # warm-up window for voxel normalisation / regression readiness
     skip_first_trs: int = 0             # volumes excluded from FD/censoring and from stage labels
     smoothing_fwhm_mm: float = 0.0
+    voxel_zscore: bool = False          # running per-voxel z-score of each reg_ready volume after the GLM / normalisation:
+                                        # (x - mean) / SD over this run's reg_ready volumes so far (the current one included);
+                                        # written to reg/ and scored. 0 until two volumes are in.
     motion: MotionConfig = field(default_factory=MotionConfig)
     censor: CensorConfig = field(default_factory=CensorConfig)
     nuisance: NuisanceConfig = field(default_factory=NuisanceConfig)
@@ -304,6 +309,8 @@ def _validate(s: Settings) -> Settings:
         raise ConfigError("pipeline.smoothing_fwhm_mm must be finite and >= 0")
     if p.voxel_norm_ref_volumes < 1:
         raise ConfigError("pipeline.voxel_norm_ref_volumes must be >= 1")
+    if p.motion.glm_wait_volumes is not None and p.motion.glm_wait_volumes < 0:
+        raise ConfigError("pipeline.motion.glm_wait_volumes must be >= 0 (or null)")
     if p.partial_epi_syn and p.registration_mode != "partial_epi":
         raise ConfigError("pipeline.partial_epi_syn requires pipeline.registration_mode=partial_epi")
     if p.registration_threads < 1:
@@ -406,7 +413,10 @@ def apply_overrides(data: dict, overrides: list[str]) -> dict:
             node = node.setdefault(part, {})
             if not isinstance(node, dict):
                 raise ConfigError(f"override {item!r}: {part} is not a section")
-        node[parts[-1]] = _parse_override_value(value)
+        if value.strip().lower() == "none" and "none" in _CHOICES.get(key.strip(), ()):
+            node[parts[-1]] = "none"          # a choice spelled none (mot_reg=none), not null
+        else:
+            node[parts[-1]] = _parse_override_value(value)
     return out
 
 

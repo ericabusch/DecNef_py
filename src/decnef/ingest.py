@@ -63,6 +63,19 @@ def convert_dicom(dicom_path: Path, raw_dir: Path, volume_idx: int, timeout: Opt
     raise RuntimeError(f"dcm2niix produced no output for volume {volume_idx} ({dicom_path})")
 
 
+def make_observer():
+    """The watchdog observer for the incoming folder. On Linux, inotify reports a file renamed in from a folder
+    that is not watched (the simulator's / replay's `<incoming>_staging`, any scanner export that stages
+    elsewhere) as an unmatched moved-to, which the default emitter turns into `created`; IncomingWatcher waits
+    for `closed` there and a renamed file is never closed, so those volumes would never arrive. The full
+    emitter reports them as `moved` (empty source, dest = the file), which on_moved handles."""
+    if sys.platform.startswith("linux"):
+        from watchdog.observers.inotify import InotifyObserver
+        return InotifyObserver(generate_full_events=True)
+    from watchdog.observers import Observer
+    return Observer()
+
+
 class IncomingWatcher(FileSystemEventHandler):
     """Collects this run's DICOMs from filesystem events into a scan-ordered queue.
     `on_first_online_volume` is called once when the first volume arrives after
@@ -93,8 +106,8 @@ class IncomingWatcher(FileSystemEventHandler):
             self.enqueue(Path(event.src_path))
 
     def on_moved(self, event):
-        # a file renamed into the folder (simulate/replay use os.replace): inotify reports it as
-        # moved-to, not created, so without this volumes never arrive on Linux
+        # a file renamed into the folder (simulate/replay use os.replace): no created/closed for it. With
+        # make_observer's full inotify emitter an unmatched moved-to arrives here with an empty source
         if not event.is_directory:
             self.enqueue(Path(event.dest_path))
 

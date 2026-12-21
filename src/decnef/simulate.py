@@ -227,11 +227,13 @@ def reg_ready_from(settings: Settings, sim: SimulationConfig) -> int:
     p = settings.pipeline
     if not p.motion.enable_regression:
         return 1
-    n_reg = 6 + int(p.nuisance.use_wm) + int(p.nuisance.use_vent) + int(p.nuisance.use_gs)
+    n_reg = {"none": 0, "mot6": 6, "mot12": 12, "dmot6": 6}.get(p.motion.mot_reg, 6)
+    n_reg += int(p.nuisance.use_wm) + int(p.nuisance.use_vent) + int(p.nuisance.use_gs)
     if settings.physio.enable:
         n_reg += PHYS_REG_COUNTS[settings.physio.phys_reg]
     n_reg += 1   # polynomial baseline term
-    return max(p.voxel_norm_ref_volumes - 1, n_reg + 1) + 1
+    wait = p.motion.glm_wait_volumes if p.motion.glm_wait_volumes is not None else p.voxel_norm_ref_volumes - 1
+    return max(wait, n_reg + 1) + 1
 
 
 # ----------------------------------------------------------------------------- level 1: scores

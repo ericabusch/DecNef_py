@@ -19,7 +19,6 @@ from typing import Optional
 import nibabel as nib
 import numpy as np
 import torch
-from watchdog.observers import Observer
 
 from . import outputs
 from .calibration import (PIPELINE_ORDER, build_native_calibration, can_build, fieldmap_path, fieldmap_ready, load_calibration,
@@ -28,14 +27,14 @@ from .config import PHYS_REG_COUNTS, Settings
 from .decoder import DecoderScorer
 from .engine import OrderedEngine, ResultEnvelope
 from .events import StageSchedule
-from .ingest import IncomingWatcher, convert_dicom, list_run_dicoms
+from .ingest import IncomingWatcher, convert_dicom, list_run_dicoms, make_observer
 from .layout import RunLayout
 from .masks import final_output_kind, mask_provenance
 from .physio import FileBuffer, PhysioError, Receiver, ReceiverConfig
 from .resampler import init_gpu_resampler
 from .rtpspy.rtp_volreg import RtpVolreg
 from .smoothing import prepare_smoother
-from .stages import (COVERAGE_POLICY, MotionRegressor, RunState, VoxelNormalizer, censor_stage, motion_stage, regression_stage,
+from .stages import (COVERAGE_POLICY, MotionRegressor, RunningZScore, RunState, VoxelNormalizer, censor_stage, motion_stage, regression_stage,
                      score_stage, smooth_stage, status_stage, transform_stage, unwarp_stage)
 from .tools import require, run
 from .qcplots import LivePlots, write_plots
@@ -209,7 +208,8 @@ def build_state(settings: Settings, layout: RunLayout, decoder_template: Optiona
             vent_mask=mask_or_none(layout.vent_mask, p.nuisance.use_vent), mot_reg=p.motion.mot_reg,
             max_poly_order=p.motion.max_poly_order, TR=p.TR, max_scan_length=p.engine.rt_max_scan_length,
             norm_ref_volumes=p.voxel_norm_ref_volumes, phys_reg=phys_reg, rtp_physio=rtp_physio,
-            regress_spikes=p.censor.regress_spikes, physio_timeout=ph.timeout if ph.enable else None)
+            regress_spikes=p.censor.regress_spikes, physio_timeout=ph.timeout if ph.enable else None,
+            wait_volumes=p.motion.glm_wait_volumes)
         for name, enabled, path in (("WM", p.nuisance.use_wm, layout.wm_mask), ("Vent", p.nuisance.use_vent, layout.vent_mask)):
             if enabled and not path.exists():
                 log.warning("[REG] %s mask missing at %s; regressor skipped", name, path)
@@ -228,7 +228,8 @@ def build_state(settings: Settings, layout: RunLayout, decoder_template: Optiona
 
     state = RunState(settings=settings, layout=layout, decoder_template=decoder_template, ref_affine=ref_img.affine,
                      volreg=volreg, applier=applier, fieldmap_path=field, motion_regressor=motion_regressor,
-                     voxel_normalizer=voxel_normalizer, gpu_resampler=gpu_resampler, smoother=smoother, scorer=scorer,
+                     voxel_normalizer=voxel_normalizer, voxel_zscore=RunningZScore() if p.voxel_zscore else None,
+                     gpu_resampler=gpu_resampler, smoother=smoother, scorer=scorer,
                      score_tracker=StageSchedule.from_config(settings.stages, p.skip_first_trs), reference_score_stats=reference_score_stats,
                      physio=physio, dvars_mask=dvars_mask, coverage=p.registration_mode == "partial_epi",
                      ref_mask=ref_mask)
@@ -348,7 +349,7 @@ def run_pipeline(settings: Settings, layout: RunLayout, score_queue=None, stop_e
                            commit_wait_timeout_s=settings.pipeline.engine.commit_wait_timeout_s,
                            max_retries=settings.pipeline.engine.max_retries, on_dropped=on_dropped)
     watcher = IncomingWatcher(int(layout.run), on_first_online_volume=on_first_online_volume)
-    observer = Observer()
+    observer = make_observer()
     observer.schedule(watcher, str(layout.incoming_root), recursive=False)
     observer.start()
     # re-list now that the observer is armed: files that landed while build_state ran (seconds) were

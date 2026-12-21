@@ -87,6 +87,33 @@ class ProcSrc:
         self.proc_data = None
 
 
+class RunningZScore:
+    """Per-voxel z-score against the run so far (pipeline.voxel_zscore): each voxel minus its mean over every
+    volume passed in so far, divided by their SD (population SD, the current volume included; Welford updates).
+    Voxels whose SD is ~0 (outside the brain, constant) and every voxel of the first volume give 0."""
+
+    def __init__(self, eps: float = 1e-6):
+        self.eps = float(eps)
+        self.n = 0
+        self._mean = None
+        self._m2 = None
+
+    def apply(self, vol_data: np.ndarray) -> np.ndarray:
+        x = np.asarray(vol_data, dtype=np.float64)
+        if self._mean is None:
+            self._mean = np.zeros_like(x)
+            self._m2 = np.zeros_like(x)
+        self.n += 1
+        delta = x - self._mean
+        self._mean += delta / self.n
+        self._m2 += delta * (x - self._mean)
+        sd = np.sqrt(self._m2 / self.n)
+        out = np.zeros_like(x, dtype=np.float32)
+        ok = sd > self.eps
+        out[ok] = ((x[ok] - self._mean[ok]) / sd[ok]).astype(np.float32)
+        return out
+
+
 class VoxelNormalizer:
     """RTPSpy-style percent-signal scaling used when regression is off:
     divide by the running mean of the first `ref_volumes` volumes, x100, clip at 200."""
@@ -125,8 +152,9 @@ class MotionRegressor:
     def __init__(self, volreg, reg_mask: Optional[Path], gs_mask: Optional[Path], wm_mask: Optional[Path],
                  vent_mask: Optional[Path], mot_reg: str, max_poly_order: float, TR: float, max_scan_length: int,
                  norm_ref_volumes: int, phys_reg: str = "None", rtp_physio=None, regress_spikes: bool = False,
-                 physio_timeout: Optional[float] = None):
-        wait_num = max(0, int(norm_ref_volumes) - 1)
+                 physio_timeout: Optional[float] = None, wait_volumes: Optional[int] = None):
+        # the GLM's warm-up: wait_volumes when given, else tied to the voxel normalisation window as before
+        wait_num = max(0, int(wait_volumes)) if wait_volumes is not None else max(0, int(norm_ref_volumes) - 1)
         # mot_reg "none" = regression without motion regressors (RTPSpy spells it 'None')
         mot_reg = "None" if str(mot_reg).lower() == "none" else mot_reg
         self._regress = RtpRegress(mot_reg=mot_reg, volreg=volreg, mask_file=str(reg_mask) if reg_mask is not None else 0,
@@ -184,6 +212,7 @@ class RunState:
     fieldmap_path: Optional[Path] = None
     motion_regressor: Optional[MotionRegressor] = None
     voxel_normalizer: Optional[VoxelNormalizer] = None
+    voxel_zscore: Optional[RunningZScore] = None   # pipeline.voxel_zscore
     proc_src: ProcSrc = field(default_factory=ProcSrc)
     gpu_resampler: object = None
     smoother: object = None
@@ -335,13 +364,17 @@ def regression_stage(state: RunState, mc_img: nib.Nifti1Image, volume_idx: int, 
     if state.motion_regressor is not None:
         state.proc_src.proc_data = np.asanyarray(mc_img.dataobj)
         cleaned, reg_ready = state.motion_regressor.apply(mc_img, volume_idx, fd_censor=fd_censor, dvars_censor=dvars_censor)
+        if reg_ready and state.voxel_zscore is not None:
+            cleaned = state.voxel_zscore.apply(cleaned)
         nib.save(nib.Nifti1Image(cleaned, mc_img.affine), str(reg_nii))
-        log_step("REG", volume_idx, "motion", start_t=t0)
+        log_step("REG", volume_idx, "motion" + (" + voxel z" if reg_ready and state.voxel_zscore is not None else ""), start_t=t0)
         reg_names, reg_row = state.motion_regressor.get_regressors(volume_idx)
         if reg_names and reg_row is not None:
             outputs.append_regressors(lay.regressors_csv, volume_idx, reg_names, reg_row)
     else:
         cleaned = state.voxel_normalizer.apply(np.asanyarray(mc_img.dataobj))
+        if state.voxel_zscore is not None:
+            cleaned = state.voxel_zscore.apply(cleaned)
         reg_ready = True
         nib.save(nib.Nifti1Image(cleaned, mc_img.affine), str(reg_nii))
         log_step("REG", volume_idx, "skipped (voxel-normalized)", start_t=t0)

@@ -32,6 +32,7 @@ pipeline:
   TR: 1.4                          # required
   analysis_space: mni              # epi | t1 | mni
   voxel_norm_ref_volumes: 20       # warm-up window: regression readiness / voxel normalisation
+  voxel_zscore: false              # running per-voxel z-score of each reg_ready volume, (x - mean) / SD over the run so far
   skip_first_trs: 0                # non-steady-state volumes: no FD/DVARS flag, kept out of the regression fit and the
                                    # normalisation reference (reg_ready false), labelled pre_label (one setting for everything)
   smoothing_fwhm_mm: 0.0
@@ -40,6 +41,8 @@ pipeline:
     mot_reg: mot6                  # motion regressors in that GLM: none | mot6 | mot12 | dmot6 (case-insensitive).
                                    # none = regression with polynomials / WM / Vent / GS / physio but no motion
     max_poly_order: inf            # inf, or a whole number (kept an int; 2.5 is refused)
+    glm_wait_volumes: null         # volumes the cumulative GLM collects before its first fit (reg_ready from the next one;
+                                   # RtpRegress raises it to n_regressors + 1). null = voxel_norm_ref_volumes - 1
     brain_radius_mm: 50.0          # FD radius (was hardcoded)
     volreg_mode: heptic            # RtpVolreg regmode (was hardcoded)
   censor:
@@ -132,6 +135,8 @@ before `start_session` (see `examples/nf_events_launcher.py`).
 | No GLM at all (voxel normalisation) | `pipeline.motion.enable_regression: false` |
 | GLM without motion regressors | `enable_regression: true`, `mot_reg: none` |
 | GLM with motion regressors | `mot_reg: mot6` (or `mot12`, `dmot6`) |
+| Linear trend only, from the first few volumes | `mot_reg: none`, `max_poly_order: 1`, `nuisance.use_wm/use_vent/use_gs: false`, `motion.glm_wait_volumes: 3` |
+| Each voxel z-scored against the run so far | `voxel_zscore: true` (after the GLM; written to `reg/`) |
 | Record FD/DVARS flags only (default) | `censor.fd.enable` / `censor.dvars.enable` true, `censor.regress_spikes: false` |
 | Censor flagged volumes in the GLM | `censor.regress_spikes: true` (needs `enable_regression: true`) |
 | No flags at all | `censor.fd.enable: false`, `censor.dvars.enable: false` |

@@ -50,6 +50,16 @@ def test_overrides_file_round_trip_and_case_folding(tmp_path):
     assert again.to_dict() == s.to_dict() and again.pipeline.motion.max_poly_order == math.inf
 
 
+def test_override_none_is_a_choice_where_the_key_allows_it(tmp_path):
+    """`--set pipeline.motion.mot_reg=none` is the choice "none" (GLM without motion regressors), not null;
+    elsewhere none still means null."""
+    f = tmp_path / "decnef.yaml"
+    f.write_text("paths: {base_data: /data}\npipeline: {TR: 1.0}\ndecoder: {template: dec.nii, roi_txt: r.txt}\n")
+    s = C.load_settings(f, overrides=["pipeline.motion.mot_reg=none", "decoder.roi_txt=none"])
+    assert s.pipeline.motion.mot_reg == "none" and s.decoder.roi_txt is None
+    assert C.load_settings(f, overrides=["pipeline.motion.mot_reg=None"]).pipeline.motion.mot_reg == "none"
+
+
 def test_migrate_legacy_settings_covers_every_regressor_setting(tmp_path):
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -146,12 +156,12 @@ def test_stage_schedule_labels_and_windows():
 
 
 def test_incoming_watcher_handles_created_closed_and_moved_events(tmp_path):
-    """inotify (Linux) reports a file renamed into the folder as moved-to, FSEvents (macOS) as created."""
+    """macOS mode (FSEvents: no close events): `created` enqueues; a file renamed into the folder arrives as moved."""
     from watchdog.events import FileClosedEvent, FileCreatedEvent, FileMovedEvent
 
     from decnef.ingest import IncomingWatcher
 
-    w = IncomingWatcher(4)
+    w = IncomingWatcher(4, wait_for_close=False)
     w.on_created(FileCreatedEvent(str(tmp_path / "001_000004_000002.dcm")))
     w.on_moved(FileMovedEvent(str(tmp_path / ".staging" / "x.dcm"), str(tmp_path / "001_000004_000001.dcm")))
     w.on_closed(FileClosedEvent(str(tmp_path / "001_000004_000002.dcm")))          # duplicate: ignored
@@ -159,6 +169,49 @@ def test_incoming_watcher_handles_created_closed_and_moved_events(tmp_path):
     assert w.next_pending()[0] == 1 and w.next_pending()[0] == 2 and w.next_pending() is None
     assert w.event_timestamp(1) is not None and w.event_timestamp(2) is not None and w.event_timestamp(3) is None
     assert w.event_timestamp(1) >= w.event_timestamp(2)        # 1 was moved in after 2 was created
+
+
+def test_incoming_watcher_linux_mode_waits_for_close(tmp_path):
+    """Linux mode (inotify): `created` is ignored (the file may be half written), `closed` and moved-in enqueue,
+    including an unmatched moved-to (empty source), as the full inotify emitter reports a rename from an
+    unwatched folder."""
+    from watchdog.events import FileClosedEvent, FileCreatedEvent, FileMovedEvent
+
+    from decnef.ingest import IncomingWatcher
+
+    w = IncomingWatcher(4, wait_for_close=True)
+    w.on_created(FileCreatedEvent(str(tmp_path / "001_000004_000002.dcm")))
+    assert w.next_pending() is None
+    w.on_closed(FileClosedEvent(str(tmp_path / "001_000004_000002.dcm")))
+    w.on_moved(FileMovedEvent("", str(tmp_path / "001_000004_000001.dcm")))
+    w.on_moved(FileMovedEvent(str(tmp_path / "001_000004_000003.dcm"), ""))       # moved out: ignored
+    assert w.next_pending()[0] == 1 and w.next_pending()[0] == 2 and w.next_pending() is None
+
+
+def test_observer_sees_files_renamed_in_from_a_sibling_folder(tmp_path):
+    """The simulator / replay stage each DICOM in `<incoming>_staging` and os.replace it in: the watcher must get
+    it on this platform's real observer (on Linux the default inotify emitter reports it only as `created`)."""
+    import os
+
+    from decnef.ingest import IncomingWatcher, make_observer
+
+    incoming, staging = tmp_path / "incoming", tmp_path / "incoming_staging"
+    incoming.mkdir()
+    staging.mkdir()
+    w = IncomingWatcher(4)
+    obs = make_observer()
+    obs.schedule(w, str(incoming), recursive=False)
+    obs.start()
+    try:
+        for v in (1, 2):
+            tmp = staging / f"001_000004_{v:06d}.dcm"
+            tmp.write_bytes(b"x")
+            os.replace(tmp, incoming / tmp.name)
+        got = [w.next_pending(timeout=5.0) for _ in range(2)]
+    finally:
+        obs.stop()
+        obs.join(timeout=5)
+    assert [g[0] if g else None for g in got] == [1, 2]
 
 
 def test_stage_timing_row_has_every_column_and_derived_waits(tmp_path):
@@ -192,3 +245,36 @@ def test_cli_reads_arguments_from_a_file(tmp_path):
     assert a.overrides == ["decoder.template=/p/with space/d.nii"] and str(a.out) == "/o"
     b = build_parser().parse_args(["replay", f"@{f}", "--replay-run", "905"])       # later flags override the file
     assert b.replay_run == 905
+
+
+def test_running_voxel_zscore_matches_the_expanding_window():
+    """pipeline.voxel_zscore: volume t is z-scored per voxel against volumes 1..t (population SD); flat voxels and
+    the first volume give 0."""
+    from decnef.stages import RunningZScore
+
+    rng = np.random.default_rng(0)
+    vols = rng.normal(100, 5, (12, 4, 3, 2))
+    vols[:, 0, 0, 0] = 7.0                               # a constant voxel
+    z = RunningZScore()
+    out = np.stack([z.apply(v) for v in vols])
+    assert np.all(out[0] == 0) and np.all(out[:, 0, 0, 0] == 0)
+    for t in range(1, 12):
+        seen = vols[: t + 1]
+        sd = seen.std(axis=0)
+        expect = np.where(sd > 1e-6, (vols[t] - seen.mean(axis=0)) / np.where(sd > 1e-6, sd, 1), 0)
+        np.testing.assert_allclose(out[t], expect, rtol=1e-5, atol=1e-5)
+
+
+def test_glm_wait_volumes_decouples_the_glm_warmup_from_voxel_normalisation(tmp_path):
+    f = tmp_path / "decnef.yaml"
+    f.write_text("paths: {base_data: /data}\npipeline: {TR: 1.0, voxel_norm_ref_volumes: 20, voxel_zscore: true,\n"
+                 "  motion: {mot_reg: none, max_poly_order: 1, glm_wait_volumes: 3}, nuisance: {use_wm: false, use_vent: false}}\n"
+                 "decoder: {template: dec.nii}\n")
+    s = C.load_settings(f)
+    assert s.pipeline.motion.glm_wait_volumes == 3 and s.pipeline.voxel_zscore is True
+    from decnef.simulate import SimulationConfig, reg_ready_from
+    assert reg_ready_from(s, SimulationConfig(level="scores")) == 4          # RtpRegress: wait 3 volumes (constant + linear + 1), fit from volume 4
+    s.pipeline.motion.glm_wait_volumes = None
+    assert reg_ready_from(s, SimulationConfig(level="scores")) == 20         # the old coupling: 20 - 1, then one more
+    with pytest.raises(C.ConfigError):
+        C.load_settings(f, overrides=["pipeline.motion.glm_wait_volumes=-1"])
