@@ -40,11 +40,11 @@ for (const b of document.querySelectorAll(".tab")) b.addEventListener("click", (
 // ----------------------------------------------------------------------------- monitor state
 const S = {
   run: null, offsets: {}, tables: {}, meta: null, lastVol: null, lastNewVolAt: 0, dirty: new Set(),
-  jobs: [], window: "all", stageColour: {}, schema: null,
+  jobs: [], window: "all", stageColour: {}, schema: null, missing: [], seriesBusy: false,
 };
 
 function resetRun(run) {
-  S.run = run; S.offsets = {}; S.tables = {}; S.meta = null; S.lastVol = null; S.lastNewVolAt = Date.now();
+  S.run = run; S.offsets = {}; S.tables = {}; S.meta = null; S.lastVol = null; S.lastNewVolAt = Date.now(); S.missing = [];
   S.stageColour = {};
   $("#mark-list").innerHTML = "";
   renderAll(true);
@@ -78,7 +78,28 @@ function xRange() {
   return { xmin: Math.max(0, v - n), xmax: v };
 }
 function markLines() {
-  return col("marks.csv", "volume_idx").filter(Number.isFinite).map(x => ({ x, color: "#7c3aed" }));
+  return col("marks.csv", "volume_idx").filter(Number.isFinite).map(x => ({ x, color: "#7c3aed" }))
+    .concat(S.missing.map(x => ({ x, color: "#dc2626" })));          // volumes that never got a row (failed/lost)
+}
+
+// Volumes the pipeline logged in any per-volume file. A volume that failed (or never arrived) writes no
+// row anywhere, so it would be invisible: the numbers between 1 and the newest one that are absent
+// everywhere are "missing" (red lines on the panels, and an alert).
+const VOLUME_FILES = ["fd_rt.csv", "scores.csv", "stage_timing_rt.csv", "regression_status_rt.csv", "dvars_rt.csv"];
+function missingVolumes() {
+  const seen = new Set(VOLUME_FILES.flatMap(f => col(f, "volume_idx")).filter(Number.isFinite));
+  if (!seen.size) return [];
+  const last = Math.max(...seen), out = [];
+  for (let v = 1; v < last; v++) if (!seen.has(v)) out.push(v);
+  return out;
+}
+function rangesText(vs) {
+  const parts = [];
+  for (let i = 0; i < vs.length; i++) {
+    let j = i; while (j + 1 < vs.length && vs[j + 1] === vs[j] + 1) j++;
+    parts.push(i === j ? `${vs[i]}` : `${vs[i]}-${vs[j]}`); i = j;
+  }
+  return parts.length > 6 ? parts.slice(0, 6).join(", ") + ", ..." : parts.join(", ");
 }
 
 // ----------------------------------------------------------------------------- panels
@@ -284,7 +305,12 @@ async function loadMeta() {
 }
 
 async function pollSeries() {
-  if (!S.run || document.hidden) return;
+  // one request at a time: a slow response must not overlap the next tick (both would append the same rows)
+  if (!S.run || document.hidden || S.seriesBusy) return;
+  S.seriesBusy = true;
+  try { await pollSeriesOnce(); } finally { S.seriesBusy = false; }
+}
+async function pollSeriesOnce() {
   const run = S.run;
   let data;
   try { data = await api(`/api/series?run=${encodeURIComponent(run)}&offsets=${encodeURIComponent(JSON.stringify(S.offsets))}`); }
@@ -292,9 +318,11 @@ async function pollSeries() {
   if (run !== S.run) return;
   for (const [file, d] of Object.entries(data)) {
     if (d.missing) continue;
-    if ((S.offsets[file] || 0) > d.offset || d.header) {   // first read, or the file was replaced
-      if (d.header) S.tables[file] = { header: d.header, idx: Object.fromEntries(d.header.map((h, i) => [h, i])), rows: [] };
-    }
+    if (d.reset || d.header) {                             // first read, or the file was replaced: rebuild
+      if (file === "marks.csv" && d.reset) $("#mark-list").innerHTML = "";
+      S.tables[file] = d.header ? { header: d.header, idx: Object.fromEntries(d.header.map((h, i) => [h, i])), rows: [] } : undefined;
+      S.dirty.add(file);
+    } else if ((d.from ?? 0) !== (S.offsets[file] || 0)) continue;   // a stale response: rows already applied
     S.offsets[file] = d.offset;
     if (d.rows.length && S.tables[file]) {
       S.tables[file].rows.push(...d.rows);
@@ -305,6 +333,8 @@ async function pollSeries() {
   const vols = ["fd_rt.csv", "scores.csv", "stage_timing_rt.csv"].map(f => col(f, "volume_idx")).flat().filter(Number.isFinite);
   const last = vols.length ? Math.max(...vols) : null;
   if (last !== S.lastVol) { S.lastVol = last; S.lastNewVolAt = Date.now(); }
+  const missing = missingVolumes();
+  if (missing.join() !== S.missing.join()) { S.missing = missing; for (const p of PANELS) for (const f of p.files) S.dirty.add(f); }
   if (!S.meta && last) loadMeta();
   renderAll(false);
   updateAlerts();
@@ -321,6 +351,7 @@ function renderMarks(rows) {
 // ----------------------------------------------------------------------------- alerts
 function updateAlerts() {
   const warn = [], bad = [], tr = TR();
+  if (S.missing.length) bad.push(`${S.missing.length} missing volume${S.missing.length > 1 ? "s" : ""} (no output): ${rangesText(S.missing)}`);
   const job = S.jobs.find(j => j.alive);
   const failed = S.jobs.length && !job ? S.jobs[S.jobs.length - 1] : null;
   if (failed && failed.returncode && !failed.stop_requested) bad.push(`last job exited with code ${failed.returncode}`);
@@ -392,7 +423,8 @@ async function initRunTab() {
   buildLauncherFields();
 }
 const FIELD_HELP = { incoming: "incoming DICOM folder (default: paths.incoming_root)", dicom_dir: "folder of the recorded run's DICOMs",
-  source_run: "run field of the recorded DICOM names", tr: "pacing in s (default: pipeline.TR)", n_volumes: "volumes to simulate" };
+  run: "run id (replay: run field of the recorded DICOM names)", replay_run: "new run id to write the replay into",
+  max_volumes: "replay only the first N volumes (default: all)", tr: "pacing in s (default: pipeline.TR)", n_volumes: "volumes to simulate" };
 function buildLauncherFields() {
   const spec = launchers[$("#launcher-select").value] || { fields: [] }, box = $("#launcher-fields");
   const saved = JSON.parse(localStorage.getItem("decnefRunForm") || "{}");
@@ -419,7 +451,7 @@ $("#start-btn").addEventListener("click", async () => {
   try {
     const job = await api("/api/jobs/start", { launcher: $("#launcher-select").value, form: runForm() });
     msg.className = "msg ok"; msg.textContent = `started: ${job.cmd.join(" ")}`;
-    $("#follow-newest").checked = true; S.logHasError = false;
+    $("#follow-newest").checked = true;
     await pollStatus(); setTimeout(refreshRuns, 2500);
   } catch (e) { msg.className = "msg error"; msg.textContent = e.message; }
 });
@@ -441,7 +473,8 @@ async function pollStatus() {
   else { js.className = "jobstate idle"; js.textContent = last ? "idle (last job finished)" : "no job"; }
   const tb = $("#jobs-table tbody"); tb.innerHTML = "";
   for (const j of [...st.jobs].reverse()) tb.append(el("tr", {}, el("td", { text: new Date(j.started * 1000).toLocaleTimeString() }),
-    el("td", { text: j.label }), el("td", { text: j.alive ? (j.stop_requested ? "stopping" : "running") : `exit ${j.returncode ?? "?"}` }),
+    el("td", { text: j.label }), el("td", { text: j.alive ? (j.stop_requested ? "stopping" : "running") + (j.reattached ? " (re-attached)" : "")
+      : (j.returncode === null && j.reattached ? "ended" : `exit ${j.returncode ?? "?"}`) }),
     el("td", { text: (j.config || "").split("/").pop() })));
   const ls = $("#log-select"), cur = ls.value;
   ls.innerHTML = "";
@@ -455,21 +488,40 @@ async function pollStatus() {
 // ----------------------------------------------------------------------------- log
 const logState = { offset: 0 };
 $("#log-select").addEventListener("change", () => { logState.offset = 0; $("#log-text").textContent = ""; });
+let logBusy = false;
 async function pollLog() {
   const id = $("#log-select").value;
-  if (!id || document.hidden) return;
+  if (!id || document.hidden || logBusy) return;
+  logBusy = true;
   try {
     const d = await api(`/api/jobs/log?id=${encodeURIComponent(id)}&offset=${logState.offset}`);
+    if (id !== $("#log-select").value) return;                 // the selection changed meanwhile
     if (d.text) {
       const pre = $("#log-text");
       pre.textContent += d.text;
       if (pre.textContent.length > 400000) pre.textContent = pre.textContent.slice(-300000);
-      const job = S.jobs.find(j => j.id === id);
-      if (/Traceback|\bERROR\b|PipelineError|SessionError/.test(d.text) && id === S.jobs[S.jobs.length - 1]?.id && !job?.stop_requested) S.logHasError = true;
       if ($("#log-follow").checked) pre.scrollTop = pre.scrollHeight;
     }
     logState.offset = d.offset;
-  } catch { /* the job may not have a log yet */ }
+  } catch { /* the job may not have a log yet */ } finally { logBusy = false; }
+}
+
+// The log alert watches the running job (else the newest one), whatever job the Log tab shows.
+const LOG_ERROR = /Traceback|\bERROR\b|PipelineError|SessionError/;
+const alertLog = { id: null, offset: 0, busy: false };
+async function pollAlertLog() {
+  const job = S.jobs.find(j => j.alive) || S.jobs[S.jobs.length - 1];
+  if (!job || alertLog.busy) return;
+  if (job.id !== alertLog.id) { alertLog.id = job.id; alertLog.offset = 0; S.logHasError = false; }
+  if (!job.alive && alertLog.done === job.id) return;            // finished job already read to the end
+  alertLog.busy = true;
+  try {
+    const d = await api(`/api/jobs/log?id=${encodeURIComponent(job.id)}&offset=${alertLog.offset}`);
+    if (job.id !== alertLog.id) return;
+    if (d.text && LOG_ERROR.test(d.text) && !job.stop_requested) S.logHasError = true;
+    alertLog.offset = d.offset;
+    if (!job.alive && !d.text) alertLog.done = job.id;
+  } catch { /* no log yet */ } finally { alertLog.busy = false; }
 }
 
 // ----------------------------------------------------------------------------- settings
@@ -598,5 +650,6 @@ refreshRuns(); pollStatus();
 setInterval(pollSeries, 1000);
 setInterval(pollStatus, 2000);
 setInterval(refreshRuns, 5000);
-setInterval(() => { if ($("#tab-log").classList.contains("active") || S.jobs.some(j => j.alive)) pollLog(); }, 1500);
+setInterval(() => { if ($("#tab-log").classList.contains("active")) pollLog(); }, 1500);
+setInterval(pollAlertLog, 2000);
 setInterval(updateAlerts, 2000);

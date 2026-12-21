@@ -21,6 +21,9 @@ from __future__ import annotations
 import atexit
 import logging
 import multiprocessing as mp
+import os
+import signal
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,12 +87,16 @@ def _pipeline_main(settings_dict: dict, layout: RunLayout, score_queue, stop_eve
     run_pipeline(from_dict(settings_dict), layout, score_queue, stop_event)
 
 
-def _physio_main(config, stop_event) -> None:
+def _physio_main(config, ready_event, stop_event) -> None:
+    """The physio listener process. Exits with an error (PhysioError) if it cannot listen; sets
+    `ready_event` once it does, so the launcher can refuse to start a run without physio."""
     from .physio import Receiver
 
     _configure_child_logging()
     receiver = Receiver(config)
-    receiver.start()
+    receiver.start(strict=True)
+    if ready_event is not None:
+        ready_event.set()
     try:
         while not stop_event.is_set():
             time.sleep(0.1)
@@ -117,8 +124,61 @@ def _drain(queue) -> list:
     return out
 
 
+def _descendant_pids(pid: int) -> list:
+    """Every process below `pid` (children, grandchildren, ...), from `ps`; [] where ps is unavailable."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    children: dict[int, list] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, todo = [], [pid]
+    while todo:
+        for kid in children.get(todo.pop(), []):
+            if kid not in found:
+                found.append(kid)
+                todo.append(kid)
+    return found
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _kill_pids(pids: list, name: str = "", grace_s: float = 2.0) -> None:
+    """SIGTERM, then SIGKILL after `grace_s`, to processes left behind by a force-stopped child
+    (its viewer / live-plot daemons are not cleaned up when it is terminated or killed)."""
+    alive = [p for p in pids if _pid_alive(p)]
+    if not alive:
+        return
+    log.warning("[session] stopping %d process(es) left by %s: %s", len(alive), name, alive)
+    for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+        for p in alive:
+            try:
+                os.kill(p, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.time() + grace_s
+        while time.time() < deadline:
+            alive = [p for p in alive if _pid_alive(p)]
+            if not alive:
+                return
+            time.sleep(0.05)
+
+
 def _stop_process(proc, stop_event, timeout: float, queue=None, name: str = "") -> Optional[int]:
-    """Cooperative stop -> terminate -> kill; drains `queue` meanwhile so a child blocked on a full pipe can exit."""
+    """Cooperative stop -> terminate -> kill; drains `queue` meanwhile so a child blocked on a full pipe can exit.
+    When the child has to be forced, its own children (e.g. the pipeline's viewer and live-plot
+    processes) are stopped too: they would otherwise outlive it."""
     if proc is None:
         return None
     if stop_event is not None:
@@ -129,6 +189,16 @@ def _stop_process(proc, stop_event, timeout: float, queue=None, name: str = "") 
         proc.join(timeout=0.05)
     if proc.is_alive():
         log.warning("[session] %s did not stop within %.1fs; terminating", name or proc.name, timeout)
+        left_behind = _descendant_pids(proc.pid)        # before the parent dies and they are re-parented
+        try:
+            return _force_stop(proc, queue, name)
+        finally:
+            _kill_pids(left_behind, name or proc.name)
+    return proc.exitcode
+
+
+def _force_stop(proc, queue, name: str) -> Optional[int]:
+    if proc.is_alive():
         proc.terminate()
         deadline = time.time() + 5.0
         while proc.is_alive() and time.time() < deadline:
@@ -150,7 +220,7 @@ class Session:
                  physio_target: Optional[Callable] = None, physio_args: tuple = (),
                  extra_processes: Optional[list] = None, queue_size: int = 200, stop_timeout_s: float = 10.0,
                  layout: Optional[RunLayout] = None, settings: Optional[Settings] = None,
-                 feeder=None, simulation=None):
+                 feeder=None, simulation=None, physio_ready=None, physio_ready_timeout_s: float = 20.0):
         self.run_dir = Path(run_dir)
         self.layout = layout
         self.settings = settings
@@ -169,6 +239,8 @@ class Session:
         self.extra_stops: dict[str, Any] = {}
         self.extra_processes: dict[str, Any] = {}
         self.exit_codes: dict[str, Optional[int]] = {}
+        self._physio_ready, self._physio_ready_timeout_s = physio_ready, float(physio_ready_timeout_s)
+        self._child_exits_reported: set = set()
         self._started = self._stopped = self._end_emitted = False
 
     # ---- lifecycle
@@ -181,6 +253,8 @@ class Session:
             if self._physio_target is not None:
                 self.physio_process = self._ctx.Process(target=self._physio_target, args=(*self._physio_args, self.physio_stop), name="physio")
                 self.physio_process.start()
+                if self._physio_ready is not None:
+                    wait_physio_ready(self.physio_process, self._physio_ready, self._physio_ready_timeout_s)
             self.pipeline_process = self._ctx.Process(target=self._pipeline_target, args=(*self._pipeline_args, self.queue, self.pipeline_stop),
                                                       name="pipeline")
             self.pipeline_process.start()
@@ -235,9 +309,32 @@ class Session:
             return [ScoreEvent(kind="error", source="session", meta={"exit_code": code, "error": f"pipeline exited with code {code}"})]
         return [ScoreEvent(kind="end", source="session", meta={"exit_code": code})]
 
+    def _child_exit_events(self) -> list:
+        """An 'error' event (source = the child's name), once, for the physio listener or an extra that
+        exited with a non-zero code while the session was running. Not fatal: the pipeline goes on."""
+        if self._stopped:
+            return []
+        out = []
+        children = [("physio", self.physio_process)] + list(self.extra_processes.items())
+        for name, proc in children:
+            if proc is None or name in self._child_exits_reported or proc.is_alive():
+                continue
+            code = proc.exitcode
+            if code in (0, None):
+                continue
+            self._child_exits_reported.add(name)
+            msg = f"{name} process exited unexpectedly with code {code}"
+            if name == "physio":
+                msg += "; physio regressors will be zero-filled from now on"
+            log.error("[session] %s", msg)
+            out.append(ScoreEvent(kind="error", source=name, meta={"exit_code": code, "error": msg}))
+        return out
+
     def poll(self) -> list:
-        """Non-blocking: every event queued now (plus the end/error event once the pipeline has exited)."""
+        """Non-blocking: every event queued now (plus the end/error event once the pipeline has exited, and an
+        error event for a crashed physio listener / extra process)."""
         events = [ScoreEvent.from_message(m) for m in _drain(self.queue)]
+        events.extend(self._child_exit_events())
         events.extend(self._end_events())
         return events
 
@@ -253,6 +350,7 @@ class Session:
             if message is not None:
                 yield ScoreEvent.from_message(message)
                 continue
+            yield from self._child_exit_events()
             for ev in self._end_events():
                 yield ev
                 if ev.kind == "error" and raise_on_error:
@@ -260,6 +358,39 @@ class Session:
                 return
             if self._end_emitted:
                 return
+
+
+# ----------------------------------------------------------------------------- physio listener
+def wait_physio_ready(proc, ready_event, timeout_s: float = 20.0) -> None:
+    """Block until the physio listener process listens. Raises SessionError if it exits first (port in
+    use, bad host): a run must not start believing physio works while every regressor is zero-filled."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if ready_event.is_set():
+            return
+        if not proc.is_alive():
+            proc.join(timeout=1.0)
+            raise SessionError(f"the physio listener could not start (exit code {proc.exitcode}); see the [BIOPAC] "
+                               f"error above (port in use?). Fix physio.host/port or set physio.enable=false.")
+        time.sleep(0.05)
+    log.error("[session] the physio listener is not listening after %.0fs; continuing, check the [BIOPAC] log", timeout_s)
+
+
+def physio_listener_setup(settings: Settings, layout: RunLayout):
+    """For `physio.listener`: (settings copy whose physio.file is the CSV the listener writes, ReceiverConfig).
+    A leftover CSV at that path (a fixed physio.file is shared by every run) is moved to `<name>.<time>.prev`
+    first, so the pipeline never reads an earlier run's regressors."""
+    from .physio import ReceiverConfig, rotate_stale_file
+
+    ph = settings.physio
+    output = Path(ph.file) if ph.file else layout.biopac_regressors_csv
+    rotate_stale_file(output)
+    settings = settings.copy()
+    settings.physio.file = output
+    rc = ReceiverConfig(host=ph.host, port=ph.port, timeout=ph.timeout, expected_regressors=PHYS_REG_COUNTS[ph.phys_reg],
+                        handshake_tr=settings.pipeline.TR if ph.handshake else None, subject=layout.sub,
+                        day=layout.day, run=layout.run, output_path=output)
+    return settings, rc
 
 
 # ----------------------------------------------------------------------------- the real thing
@@ -301,20 +432,13 @@ def start_session(cfg: SessionConfig, simulate=None) -> Session:
         outputs.write_metadata(layout.metadata_json, cfg.metadata)
     if simulate is not None:   # provenance: this run was simulated/replayed, and how
         outputs.write_metadata(layout.metadata_json, {"simulation": {"level": simulate.level, **simulate.to_dict()}})
-    physio_target = physio_args = None
-    ph = settings.physio
-    if ph.listener:
-        from .physio import ReceiverConfig
-
-        output = Path(ph.file) if ph.file else layout.biopac_regressors_csv
-        settings = settings.copy()
-        settings.physio.file = output
-        physio_target = _physio_main
-        physio_args = (ReceiverConfig(host=ph.host, port=ph.port, timeout=ph.timeout, expected_regressors=PHYS_REG_COUNTS[ph.phys_reg],
-                                      handshake_tr=settings.pipeline.TR if ph.handshake else None, subject=layout.sub,
-                                      day=layout.day, run=layout.run, output_path=output),)
+    physio_target = physio_args = physio_ready = None
+    if settings.physio.listener:
+        settings, receiver_config = physio_listener_setup(settings, layout)
+        physio_ready = mp.get_context("spawn").Event()
+        physio_target, physio_args = _physio_main, (receiver_config, physio_ready)
     session = Session(run_dir=layout.run_dir, pipeline_target=pipeline_target, pipeline_args=(settings.to_dict(), layout, *pipeline_extra),
                       physio_target=physio_target, physio_args=physio_args or (), extra_processes=cfg.extra_processes,
                       queue_size=cfg.queue_size, stop_timeout_s=cfg.stop_timeout_s, layout=layout, settings=settings,
-                      feeder=feeder, simulation=sim_paths)
+                      feeder=feeder, simulation=sim_paths, physio_ready=physio_ready)
     return session.start()

@@ -247,6 +247,15 @@ def test_replay_of_simulated_dicoms_reproduces_the_scores(tmp_path):
     assert len(a) == 14 and a == b
     meta = json.loads((s2.run_dir / "session_metadata.json").read_text())
     assert meta["settings"]["pipeline"]["TR"] == 0.3 and meta["simulation"]["tr"] == 0.5   # pacing != pipeline TR
+    # I24: `decnef replay` without --max-volumes ends when every recorded volume was processed: exit 0
+    from decnef.cli import main
+    cfg = tmp_path / "real.yaml"
+    C.write_config_file(cfg, real)
+    code = main(["replay", "--config", str(cfg), "--sub", "sim", "--day", "1", "--run", "5", "--replay-run", "906",
+                 "--dicom-dir", str(tmp_path / "A" / "incoming"), "--out", str(tmp_path / "C"), "--tr", "0.3", "--timeout", "60"])
+    assert code == 0
+    c = [(r["volume_idx"], r["score_raw"]) for r in csv.DictReader(open(tmp_path / "C" / "data" / "sub-sim" / "1" / "func" / "906" / "scores.csv"))]
+    assert c == [(v, s) for v, s, _ in a]
 
 
 def _drain_until(session, n, timeout=120):
@@ -256,3 +265,45 @@ def _drain_until(session, n, timeout=120):
         assert time.time() < deadline, f"stalled: {len(events)} events"
         time.sleep(0.1)
     return events
+
+
+# ----------------------------------------------------------------------------- I24: exit codes
+class _FakeSession:
+    def __init__(self, batches):
+        self.batches = list(batches)
+
+    def poll(self):
+        return self.batches.pop(0) if self.batches else []
+
+
+def _ev(kind, v=None, source="pipeline", **meta):
+    from decnef.events import ScoreEvent
+    return ScoreEvent(kind=kind, source=source, volume_idx=v, meta=meta)
+
+
+def test_consume_counts_and_exit_code():
+    from decnef.cli import _consume, run_exit_code
+
+    ok = _consume(_FakeSession([[_ev("tick", 1), _ev("tick", 2)], [_ev("tick", 3)]]), 3, 5.0, lambda: True, log_each=False)
+    assert (ok.n_seen, ok.failed, ok.n_ok, ok.n_errors) == (3, False, 3, 0) and run_exit_code(ok, 3) == 0
+    n_seen, failed = ok                                                 # still unpacks as the old pair
+    all_bad = _consume(_FakeSession([[_ev("error", v, error="boom") for v in (1, 2, 3)]]), 3, 5.0, lambda: True, log_each=False)
+    assert all_bad.n_errors == 3 and all_bad.n_ok == 0 and run_exit_code(all_bad, 3) == 1
+    some_bad = _consume(_FakeSession([[_ev("tick", 1), _ev("error", 2, error="x"), _ev("tick", 3)]]), 3, 5.0, lambda: True, log_each=False)
+    assert run_exit_code(some_bad, 3) == 1
+    ended_early = _consume(_FakeSession([[_ev("tick", 1), _ev("end", source="session")]]), 3, 5.0, lambda: True, log_each=False)
+    assert not ended_early.failed and run_exit_code(ended_early, 3) == 1          # 1 of 3 volumes
+    nothing = _consume(_FakeSession([]), 3, 0.3, lambda: False, log_each=False)
+    assert nothing.failed and run_exit_code(nothing, 3) == 1
+    crashed = _consume(_FakeSession([[_ev("tick", 1), _ev("error", source="session", error="exit 1")]]), 1, 5.0, lambda: True, log_each=False)
+    assert run_exit_code(crashed, 1) == 1
+
+
+def test_cli_simulate_scores_level_exit_code(tmp_path):
+    from decnef.cli import main
+
+    cfg = tmp_path / "s.yaml"
+    C.write_config_file(cfg, _settings(tmp_path, stages=False))
+    args = ["simulate", "--config", str(cfg), "--sub", "00", "--day", "1", "--run", "4", "--level", "scores",
+            "--out", str(tmp_path / "sim"), "--n-volumes", "4", "--tr", "0.05", "--quiet"]
+    assert main(args) == 0

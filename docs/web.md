@@ -15,7 +15,11 @@ Open the printed URL (it carries a token; every request needs it). Bookmark
 
 ## It never gets in the way of a scan
 
-- Standard library only; its own process, at low priority (`nice 10`).
+- Standard library only; its own process. Jobs it starts run at the priority
+  you started `decnef web` with (the dashboard process is *not* reniced, since
+  every child would inherit that). On Linux the threads that answer the page
+  lower only their own priority (per-thread nice 10); on macOS the dashboard
+  runs at normal priority (its work is a few small file reads per second).
 - It only **reads** run folders: once a second, just the CSV lines added since
   the last read. It never takes events from the pipeline's score queue.
 - The slice view is a small PNG made from the newest volume when it changes.
@@ -23,7 +27,9 @@ Open the printed URL (it carries a token; every request needs it). Bookmark
   tab is hidden.
 - Jobs started from the page run in their own process group: closing the page,
   or stopping `decnef web`, leaves them running; restart the dashboard and it
-  picks the run up again from its files.
+  picks the run up again from its files and re-attaches to the job (pid,
+  process group, config and log are kept in `<jobs-dir>/jobs.json`): it shows
+  as running and **Stop** works. Its exit code is not known after a restart.
 - Listens on this computer only (`--host 127.0.0.1`). Do not expose it on the
   hospital network; from another machine use an SSH tunnel
   (`ssh -L 8765:127.0.0.1:8765 lab-machine`).
@@ -52,7 +58,11 @@ want (remembered per browser):
 The bar under the header turns yellow or red with a short message for: FD above
 threshold, 3+ censored volumes in a row, a late volume (> 1.5 TR gap),
 processing slower than the TR (red when growing), no new volume for a while
-during a job, decoder weight in view < 80 %, a failed job or an error in its log.
+during a job, decoder weight in view < 80 %, a failed job or an error in its log
+(the log of the running job, else the newest one, whichever job the Log tab
+shows), and **missing volumes**: a volume that failed or never arrived writes no
+row in any file, so every number between 1 and the newest volume that has no
+row anywhere is listed in the bar and drawn as a red line on the panels.
 
 **Mark an event**: type a note (press `M` to jump to the box) or use the quick
 buttons. Saved to `<run>/marks.csv` (`volume_idx, wall_time, iso_time, note`,
@@ -61,6 +71,9 @@ panel.
 
 **Run.** Start `decnef run` (live scanner data), `decnef simulate` or `decnef
 replay`, or a task launcher (below), with a config from the configs folder.
+For a replay, *run* is the run field of the recorded DICOM names and
+*replay_run* the new run id written under the job's folder (as `decnef replay
+--run R --replay-run N`); *max_volumes* is optional.
 One job at a time. **Stop** sends Ctrl-C (the ordered shutdown), then
 terminates after 15 s. The Log tab shows the job's output.
 

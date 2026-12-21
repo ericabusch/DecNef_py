@@ -1,6 +1,7 @@
 """`decnef web`: the dashboard server (standard library only). Reads run folders incrementally, edits configs
 through the pipeline's validation, marks events, starts/stops jobs as separate process groups."""
 import json
+import os
 import shutil
 import sys
 import threading
@@ -108,8 +109,16 @@ def test_builtin_command_lines(tmp_path):
     form = {"config": "/c/p.yaml", "sub": "1", "day": "2", "run": "3", "ap_block": "4", "pa_block": "5"}
     run = W.builtin_command("decnef_run", dict(form, incoming="/in"), tmp_path)
     assert run[1:4] == ["-m", "decnef.cli", "run"] and run[run.index("--ap-block") + 1] == "4" and run[-1] == "/in"
-    rep = W.builtin_command("decnef_replay", dict(form, dicom_dir="/d", source_run="6"), tmp_path)
-    assert rep[rep.index("--out") + 1] == str(tmp_path) and rep[rep.index("--source-run") + 1] == "6"
+    rep = W.builtin_command("decnef_replay", dict(form, dicom_dir="/d", replay_run="906", max_volumes="10"), tmp_path)
+    assert rep[rep.index("--out") + 1] == str(tmp_path) and rep[rep.index("--replay-run") + 1] == "906"
+    # I24: the dashboard's replay command line is one `decnef replay` accepts
+    from decnef.cli import build_parser
+    a = build_parser().parse_args(rep[3:])
+    assert (a.run, a.replay_run, a.max_volumes, str(a.dicom_dir), a.ap_block) == (3, 906, 10, "/d", 4)
+    with pytest.raises(ValueError, match="replay_run"):
+        W.builtin_command("decnef_replay", dict(form, dicom_dir="/d"), tmp_path)
+    sim = W.builtin_command("decnef_simulate", form, tmp_path)
+    build_parser().parse_args(sim[3:])
 
 
 # ----------------------------------------------------------------------------- over HTTP
@@ -173,3 +182,120 @@ def test_http_config_edit_validate_save(http):
     assert call("/api/config/save", {"name": "../evil.yaml", "values": values})[0] == 400
     marked = json.loads(call("/api/mark", {"run": str(run), "note": "cough"})[1])
     assert marked["note"] == "cough"
+
+
+# ----------------------------------------------------------------------------- C10: job priority
+def test_jobs_start_at_the_priority_decnef_web_was_launched_with(tmp_path, http):
+    """The dashboard must not renice its process: jobs inherit it (the pipeline ran at nice 15). Started
+    through a request thread (which lowers its own priority on Linux), the job still has our niceness."""
+    call, dash, _ = http
+    launchers = tmp_path / "nice.yaml"
+    launchers.write_text(f"nice:\n  label: prints its niceness\n  fields: []\n"
+                         f"  command: [\"{sys.executable}\", \"-c\", \"import os; print('NICE', os.nice(0), flush=True)\"]\n")
+    dash.custom_launchers = dash._load_launchers(launchers)
+    dash.launchers["nice"] = {"label": "nice", "fields": []}
+    status, body, _ = call("/api/jobs/start", {"launcher": "nice", "form": {}})
+    assert status == 200, body
+    job = dash.jobs[json.loads(body)["id"]]
+    for _ in range(100):
+        if not job.alive():
+            break
+        time.sleep(0.05)
+    line = [ln for ln in job.log_path.read_text().splitlines() if ln.startswith("NICE")][0]
+    assert int(line.split()[1]) == os.nice(0)
+
+
+def test_serve_does_not_renice_the_process(monkeypatch, tmp_path):
+    called = []
+    monkeypatch.setattr(W.os, "nice", lambda n: called.append(n))
+    monkeypatch.setattr(W, "make_server", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        W.serve(tmp_path / "configs", tmp_path / "jobs", open_browser=False)
+    assert called == []
+
+
+# ----------------------------------------------------------------------------- I27
+def test_read_new_rows_offsets_are_robust(tmp_path):
+    p = tmp_path / "fd_rt.csv"
+    p.write_text("volume_idx,fd\n1,0.1\n2,0.2\n")
+    first = W.read_new_rows(p, 0)
+    assert first["from"] == 0 and len(first["rows"]) == 2
+    again = W.read_new_rows(p, first["offset"])
+    assert again["rows"] == [] and again["from"] == first["offset"] and "reset" not in again
+    # replaced by a longer file: the old offset falls mid-line -> restart with the header
+    p.write_text("volume_idx,fd\n10,0.55555\n11,0.6\n12,0.7\n")
+    r = W.read_new_rows(p, first["offset"])
+    assert r["reset"] and r["header"] == ["volume_idx", "fd"] and [row[0] for row in r["rows"]] == ["10", "11", "12"]
+    assert W.read_new_rows(p, 10_000)["reset"] and W.read_new_rows(p, -5)["reset"]
+
+
+def test_config_in_use_guard_compares_resolved_paths(app, tmp_path):
+    dash, _ = app
+    launchers = tmp_path / "cfg_launcher.yaml"
+    launchers.write_text(f"holder:\n  label: holds a config\n  fields: [config]\n"
+                         f"  command: [\"{sys.executable}\", \"-c\", \"import time; time.sleep(30)\"]\n")
+    dash.custom_launchers = dash._load_launchers(launchers)
+    dash.launchers["holder"] = {"label": "holder", "fields": ["config"]}
+    job = dash.start_job("holder", {"config": "phantom.yaml"})
+    try:
+        assert dash.configs_in_use() == {str((dash.configs_dir / "phantom.yaml").resolve())}
+        srv = W.make_server(dash, "127.0.0.1", 0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        from decnef.config import load_settings
+        values = load_settings(dash.configs_dir / "phantom.yaml").to_dict()
+        req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/api/config/save",
+                                     data=json.dumps({"name": "phantom.yaml", "values": values, "overwrite": True}).encode(),
+                                     headers={"X-Decnef-Token": "tok", "Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req, timeout=10)
+        assert exc.value.code == 400 and b"used by the running job" in exc.value.read()
+        srv.shutdown()
+        srv.server_close()
+    finally:
+        job.stop()
+        for _ in range(100):
+            if not job.alive():
+                break
+            time.sleep(0.05)
+
+
+def test_a_restarted_dashboard_reattaches_to_a_running_job(app, tmp_path):
+    dash, _ = app
+    job = dash.start_job("sleeper", {"sub": "07", "seconds": "60"})
+    try:
+        assert (dash.jobs_dir / "jobs.json").exists()
+        again = W.Dashboard(dash.configs_dir, dash.jobs_dir, token="tok")         # the server restarted
+        j2 = again.jobs[job.id]
+        assert j2.alive() and j2.pid == job.pid and j2.to_dict()["reattached"]
+        with pytest.raises(RuntimeError, match="already running"):
+            again.start_job("decnef_simulate", {"config": "phantom.yaml", "sub": "1", "day": "1", "run": "1"})
+        j2.stop()                                                                 # stop works through the process group
+        for _ in range(100):
+            if not job.alive():
+                break
+            time.sleep(0.05)
+        assert not job.alive()
+        again.save_jobs()
+        third = W.Dashboard(dash.configs_dir, dash.jobs_dir, token="tok")
+        assert not third.jobs[job.id].alive() and third.jobs[job.id].pid is None   # a dead pid is not re-attached
+    finally:
+        job.stop()
+
+
+def test_job_log_offsets_count_bytes(app):
+    dash, _ = app
+    job = dash.start_job("sleeper", {"sub": "éé", "seconds": "0"})
+    for _ in range(100):
+        if not job.alive():
+            break
+        time.sleep(0.05)
+    with open(job.log_path, "ab") as f:
+        f.write(b"bad bytes \xff\xfe\n")                       # decoded as U+FFFD: 3 bytes each when re-encoded
+    srv = W.make_server(dash, "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/api/jobs/log?id={job.id}&offset=0"
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"X-Decnef-Token": "tok"}), timeout=10) as r:
+        d = json.loads(r.read())
+    srv.shutdown()
+    srv.server_close()
+    assert d["offset"] == job.log_path.stat().st_size and "task éé" in d["text"]

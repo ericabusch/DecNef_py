@@ -27,6 +27,31 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 
+class PhysioError(RuntimeError):
+    """The physio receiver could not start (e.g. its port is in use)."""
+
+
+def rotate_stale_file(path: Path) -> Optional[Path]:
+    """Move a leftover regressors CSV out of the way before a run appends to it (a fixed `physio.file`
+    is shared by every run; reading it from the start would give this run the previous run's volumes).
+    Nothing is deleted: the old file becomes `<name>.<time>.prev`. Returns the new name, or None."""
+    path = Path(path)
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return None
+    except OSError:
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = path.with_name(f"{path.name}.{stamp}.prev")
+    n = 1
+    while target.exists():
+        target = path.with_name(f"{path.name}.{stamp}-{n}.prev")
+        n += 1
+    path.rename(target)
+    log.warning("[BIOPAC] %s held regressors from an earlier run; moved to %s", path, target.name)
+    return target
+
+
 @dataclass
 class ReceiverConfig:
     host: str
@@ -55,18 +80,31 @@ class Receiver:
         self._conn: Optional[socket.socket] = None
         self._output_lock = threading.Lock()
         self._bound = threading.Event()
+        self.bind_error: Optional[OSError] = None
 
     @property
     def port(self) -> int:
         """The bound port (useful when configured with port 0)."""
         return self._server_sock.getsockname()[1] if self._server_sock is not None else self.config.port
 
-    def start(self, wait_bound: float = 2.0):
+    def start(self, wait_bound: float = 2.0, strict: bool = False):
+        """Listen in a background thread. If the port cannot be bound, an ERROR is logged (regressors
+        would all be zero-filled) and, with `strict`, PhysioError is raised."""
         if self._thread is not None:
             return
         self._thread = threading.Thread(target=self._run_server, daemon=True)
         self._thread.start()
         self._bound.wait(timeout=wait_bound)
+        if self.bind_error is not None:
+            msg = (f"BIOPAC receiver could NOT listen on {self.config.host}:{self.config.port}: {self.bind_error}; "
+                   f"no physio regressors will arrive (every volume would be zero-filled)")
+            log.error("[BIOPAC] %s", msg)
+            if strict:
+                raise PhysioError(msg)
+            return
+        if not self._bound.is_set():
+            log.warning("[BIOPAC] receiver not listening yet on %s:%s after %.1fs", self.config.host, self.config.port, wait_bound)
+            return
         log.info("BIOPAC receiver listening on %s:%s", self.config.host, self.port)
 
     def stop(self):
@@ -117,8 +155,13 @@ class Receiver:
     def _run_server(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            server.bind((self.config.host, self.config.port))
-            server.listen(1)
+            try:
+                server.bind((self.config.host, self.config.port))
+                server.listen(1)
+            except OSError as exc:            # port in use / bad host: reported by start(), never silent
+                self.bind_error = exc
+                self._bound.set()
+                return
             server.settimeout(0.5)
             self._server_sock = server
             self._bound.set()
