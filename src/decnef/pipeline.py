@@ -27,7 +27,7 @@ from .config import PHYS_REG_COUNTS, Settings
 from .decoder import DecoderScorer
 from .engine import OrderedEngine, ResultEnvelope
 from .events import StageSchedule
-from .ingest import IncomingWatcher, convert_dicom, list_run_dicoms, make_observer
+from .ingest import IncomingWatcher, convert_dicom, list_run_dicoms, make_observer, rescan_for_missed
 from .layout import RunLayout
 from .masks import final_output_kind, mask_provenance
 from .physio import FileBuffer, PhysioError, Receiver, ReceiverConfig
@@ -42,6 +42,8 @@ from .viewer import ViewerConfig, ViewerHandle
 
 log = logging.getLogger(__name__)
 POLL_INTERVAL_S = 0.2
+RESCAN_IDLE_TRS = 1.5        # no new volume for this many TRs: re-list the folder in case a file event was missed
+RESCAN_MIN_AGE_S = 1.0       # a re-listed DICOM is taken only once nothing has written to it for this long
 
 
 class PipelineError(RuntimeError):
@@ -377,9 +379,19 @@ def run_pipeline(settings: Settings, layout: RunLayout, score_queue=None, stop_e
             pump()
         watcher.set_online()
         log.info("[RT] online: watching %s for run %s", layout.incoming_root, layout.run)
+        rescan_every = max(1.0, RESCAN_IDLE_TRS * float(settings.pipeline.TR))
+        last_new = last_rescan = time.time()
         while stop_event is None or not stop_event.is_set():
-            if not pump():
-                time.sleep(POLL_INTERVAL_S)
+            if pump():
+                last_new = time.time()
+                continue
+            now = time.time()
+            if now - last_new >= rescan_every and now - last_rescan >= rescan_every:
+                # safety net: a missed file event must not stall the run (the watcher dedups by scan)
+                last_rescan = now
+                rescan_for_missed(watcher, layout.incoming_root, int(layout.run), min_age_s=RESCAN_MIN_AGE_S)
+                continue
+            time.sleep(POLL_INTERVAL_S)
         log.info("[RT] stop requested")
     except KeyboardInterrupt:
         log.info("[RT] interrupted")

@@ -1,6 +1,7 @@
 import csv
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -169,6 +170,80 @@ def test_incoming_watcher_handles_created_closed_and_moved_events(tmp_path):
     assert w.next_pending()[0] == 1 and w.next_pending()[0] == 2 and w.next_pending() is None
     assert w.event_timestamp(1) is not None and w.event_timestamp(2) is not None and w.event_timestamp(3) is None
     assert w.event_timestamp(1) >= w.event_timestamp(2)        # 1 was moved in after 2 was created
+
+
+def _watch(folder, run_id):
+    """A real observer on `folder` (as the pipeline arms it) feeding an IncomingWatcher."""
+    from decnef.ingest import IncomingWatcher, make_observer
+
+    watcher = IncomingWatcher(run_id)
+    observer = make_observer()
+    observer.schedule(watcher, str(folder), recursive=False)
+    observer.start()
+    return watcher, observer
+
+
+def _wait_for(watcher, n, timeout=5.0):
+    import time
+
+    got, t_end = [], time.time() + timeout
+    while len(got) < n and time.time() < t_end:
+        item = watcher.next_pending(timeout=0.1)
+        if item is not None:
+            got.append(item[0])
+    return got
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify: Linux waits for `closed`/`moved`, never `created`")
+def test_real_observer_sees_files_written_in_place_and_renamed_in(tmp_path):
+    """What actually reaches the watcher from inotify, not hand-built events. The simulator and replay stage
+    each DICOM in a sibling folder and os.replace it in: with watchdog's default observer that arrives as
+    `created` (ignored on Linux) and every volume after the startup listing was lost. A file written in place
+    (the scanner over Samba) arrives as `closed`; a rename inside the folder as `moved`."""
+    import os
+
+    incoming, staging = tmp_path / "incoming", tmp_path / "incoming_staging"
+    incoming.mkdir(), staging.mkdir()
+    watcher, observer = _watch(incoming, 4)
+    try:
+        (staging / "001_000004_000001.dcm").write_bytes(b"x" * 1000)              # simulator / replay: rename in
+        os.replace(staging / "001_000004_000001.dcm", incoming / "001_000004_000001.dcm")
+        with open(incoming / "001_000004_000002.dcm", "wb") as f:                # scanner: written in place
+            f.write(b"x" * 1000)
+        (incoming / "001_000004_000003.dcm.part").write_bytes(b"x" * 1000)         # rename inside the folder
+        os.replace(incoming / "001_000004_000003.dcm.part", incoming / "001_000004_000003.dcm")
+        (staging / "001_000005_000001.dcm").write_bytes(b"x")                      # another run: ignored
+        os.replace(staging / "001_000005_000001.dcm", incoming / "001_000005_000001.dcm")
+        assert sorted(_wait_for(watcher, 3)) == [1, 2, 3]
+        assert _wait_for(watcher, 1, timeout=0.5) == []                            # no duplicates, no run 5
+        assert all(watcher.event_timestamp(s) is not None for s in (1, 2, 3))
+    finally:
+        observer.stop()
+        observer.join(timeout=5)
+
+
+def test_rescan_queues_only_missed_files_that_are_no_longer_being_written(tmp_path):
+    """The safety net behind a missed file event: a DICOM nobody queued is picked up by re-listing the folder,
+    but only once its mtime is `min_age_s` old (a Samba write can take seconds); queued scans are not touched."""
+    import os
+    import time
+
+    from decnef.ingest import IncomingWatcher, rescan_for_missed
+
+    w = IncomingWatcher(4, wait_for_close=True)
+    old = time.time() - 10
+    for scan in (1, 2, 3):
+        path = tmp_path / f"001_000004_00000{scan}.dcm"
+        path.write_bytes(b"x")
+        os.utime(path, (old, old))
+    (tmp_path / "001_000004_000004.dcm").write_bytes(b"x")                         # still being written (fresh mtime)
+    (tmp_path / "001_000005_000001.dcm").write_bytes(b"x")                         # another run
+    w.enqueue(tmp_path / "001_000004_000001.dcm")                                  # seen by its event
+    assert w.next_pending()[0] == 1
+    assert rescan_for_missed(w, tmp_path, 4, min_age_s=1.0) == [2, 3]
+    assert rescan_for_missed(w, tmp_path, 4, min_age_s=1.0) == []                  # already queued
+    assert w.next_pending()[0] == 2 and w.next_pending()[0] == 3 and w.next_pending() is None
+    assert rescan_for_missed(w, tmp_path, 4, min_age_s=0.0) == [4]
 
 
 def test_incoming_watcher_linux_mode_waits_for_close(tmp_path):
